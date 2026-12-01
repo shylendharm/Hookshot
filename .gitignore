@@ -1,0 +1,15 @@
+# Python virtual environments & bytecode
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local secrets & environment files
+.env
+.env.local
+
+# IDE & OS artifacts
+.DS_Store
+Thumbs.db

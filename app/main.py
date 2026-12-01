@@ -1,0 +1,66 @@
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import Depends, FastAPI, Response, status
+from redis.asyncio import Redis
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.config import get_settings
+from app.core.redis import close_redis, get_redis
+from app.db.session import engine, get_db
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Manage application startup validation and graceful pool shutdown."""
+    logger.info("Starting %s in %s mode", settings.APP_NAME, settings.APP_ENV)
+    yield
+    logger.info("Shutting down %s; closing database and Redis pools", settings.APP_NAME)
+    await close_redis()
+    await engine.dispose()
+
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+
+@app.get("/health/live", tags=["health"])
+async def liveness_check() -> dict[str, str]:
+    """Return 200 OK as long as the API process and event loop are responsive."""
+    return {"status": "alive"}
+
+
+@app.get("/health/ready", tags=["health"])
+async def readiness_check(
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+) -> dict[str, object]:
+    """Verify live connectivity to PostgreSQL and Redis before serving traffic."""
+    checks: dict[str, str] = {"postgres": "ok", "redis": "ok"}
+
+    try:
+        await db.execute(text("SELECT 1"))
+    except Exception:
+        logger.exception("Readiness check failed for PostgreSQL")
+        checks["postgres"] = "unavailable"
+
+    try:
+        await redis.ping()
+    except Exception:
+        logger.exception("Readiness check failed for Redis")
+        checks["redis"] = "unavailable"
+
+    if any(value != "ok" for value in checks.values()):
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return {"status": "not_ready", "checks": checks}
+
+    return {"status": "ready", "checks": checks}
