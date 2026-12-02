@@ -1,6 +1,7 @@
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 from fastapi import Depends, FastAPI, Response, status
 from redis.asyncio import Redis
@@ -41,8 +42,8 @@ async def liveness_check() -> dict[str, str]:
 @app.get("/health/ready", tags=["health"])
 async def readiness_check(
     response: Response,
-    db: AsyncSession = Depends(get_db),
-    redis: Redis = Depends(get_redis),
+    db: Annotated[AsyncSession, Depends(get_db)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> dict[str, object]:
     """Verify live connectivity to PostgreSQL and Redis before serving traffic."""
     checks: dict[str, str] = {"postgres": "ok", "redis": "ok"}
