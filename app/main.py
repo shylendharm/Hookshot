@@ -9,11 +9,14 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
+from app.core.logging import configure_logging
+from app.core.middleware import CorrelationIdMiddleware
 from app.core.redis import close_redis, get_redis
 from app.db.session import engine, get_db
 
-logger = logging.getLogger(__name__)
 settings = get_settings()
+configure_logging(settings.LOG_LEVEL)
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -31,6 +34,7 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.add_middleware(CorrelationIdMiddleware)
 
 
 @app.get("/health/live", tags=["health"])
