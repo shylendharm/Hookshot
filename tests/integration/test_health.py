@@ -2,10 +2,12 @@ from collections.abc import AsyncGenerator
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from pytest_mock import MockerFixture
 
-from app.core.redis import close_redis, get_redis
+import app.core.redis as redis_module
+from app.core.redis import close_redis, get_redis, get_redis_client
 from app.db.session import engine, get_db
-from app.main import app
+from app.main import app, lifespan
 
 
 @pytest.fixture(autouse=True)
@@ -74,3 +76,21 @@ async def test_readiness_returns_503_when_postgres_unavailable() -> None:
         "status": "not_ready",
         "checks": {"postgres": "unavailable", "redis": "ok"},
     }
+
+async def test_lifespan_closes_active_redis_pool_on_shutdown() -> None:
+    async with lifespan(app):
+        client = get_redis_client()
+        assert await client.ping() is True
+        assert redis_module._redis_client is not None
+
+    assert redis_module._redis_client is None
+
+async def test_get_db_rolls_back_on_exception(mocker: MockerFixture) -> None:
+    gen = get_db()
+    session = await gen.__anext__()
+    rollback_spy = mocker.spy(session, "rollback")
+
+    with pytest.raises(RuntimeError, match="Simulated route crash"):
+        await gen.athrow(RuntimeError("Simulated route crash"))
+
+    rollback_spy.assert_awaited_once()

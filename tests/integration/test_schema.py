@@ -1,8 +1,9 @@
+import hashlib
 from collections.abc import AsyncGenerator
 
 import pytest
-from sqlalchemy import delete, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, select, text
+from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import engine
@@ -31,8 +32,8 @@ async def _create_tenant_and_endpoint(
 ) -> tuple[Tenant, Endpoint]:
     tenant = Tenant(
         name=f"Acme-{suffix}",
-        api_key_hash=f"{suffix}" * 64,
-        api_key_prefix=f"hk_test_{suffix}",
+        api_key_hash=hashlib.sha256(suffix.encode("utf-8")).hexdigest(),
+        api_key_prefix=f"hk_test_{suffix}"[:16],
     )
     db.add(tenant)
     await db.flush()
@@ -198,3 +199,136 @@ async def test_on_delete_restrict_blocks_deleting_tenant_with_endpoints(
         async with db_session.begin_nested():
             await db_session.execute(delete(Tenant).where(Tenant.id == tenant.id))
             await db_session.flush()
+
+@pytest.mark.parametrize("bad_timeout", [99, 30001])
+async def test_endpoint_timeout_ms_rejects_out_of_bounds(
+    db_session: AsyncSession,
+    bad_timeout: int,
+) -> None:
+    tenant, _ = await _create_tenant_and_endpoint(db_session, suffix="t1")
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                Endpoint(
+                    tenant_id=tenant.id,
+                    url="https://example.com/bounds",
+                    signing_secret_encrypted="secret",
+                    timeout_ms=bad_timeout,
+                )
+            )
+            await db_session.flush()
+
+@pytest.mark.parametrize("valid_timeout", [100, 30000])
+async def test_endpoint_timeout_ms_accepts_exact_boundaries(
+    db_session: AsyncSession,
+    valid_timeout: int,
+) -> None:
+    tenant, _ = await _create_tenant_and_endpoint(db_session, suffix=f"t{valid_timeout}")
+
+    endpoint = Endpoint(
+        tenant_id=tenant.id,
+        url="https://example.com/bounds-ok",
+        signing_secret_encrypted="secret",
+        timeout_ms=valid_timeout,
+    )
+    db_session.add(endpoint)
+    await db_session.flush()
+    assert endpoint.timeout_ms == valid_timeout
+
+async def test_delivery_attempt_uniqueness_and_negative_latency(
+    db_session: AsyncSession,
+) -> None:
+    _, endpoint = await _create_tenant_and_endpoint(db_session, suffix="da")
+    event = WebhookEvent(
+        endpoint_id=endpoint.id,
+        correlation_id="corr-da",
+        event_type="invoice.paid",
+        payload={"id": 1},
+    )
+    db_session.add(event)
+    await db_session.flush()
+
+    db_session.add(
+        DeliveryAttempt(
+            event_id=event.id,
+            attempt_number=1,
+            http_status_code=503,
+            latency_ms=120,
+            worker_id="worker-1",
+        )
+    )
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                DeliveryAttempt(
+                    event_id=event.id,
+                    attempt_number=1,
+                    http_status_code=200,
+                    latency_ms=40,
+                    worker_id="worker-2",
+                )
+            )
+            await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                DeliveryAttempt(
+                    event_id=event.id,
+                    attempt_number=2,
+                    http_status_code=None,
+                    latency_ms=-1,
+                    worker_id="worker-1",
+                )
+            )
+            await db_session.flush()
+
+async def test_on_delete_restrict_blocks_deleting_endpoints_and_events(
+    db_session: AsyncSession,
+) -> None:
+    _, endpoint = await _create_tenant_and_endpoint(db_session, suffix="res")
+    event = WebhookEvent(
+        endpoint_id=endpoint.id,
+        correlation_id="corr-res",
+        event_type="order.created",
+        payload={"id": 9},
+    )
+    db_session.add(event)
+    await db_session.flush()
+
+    attempt = DeliveryAttempt(
+        event_id=event.id,
+        attempt_number=1,
+        http_status_code=200,
+        latency_ms=35,
+        worker_id="worker-1",
+    )
+    db_session.add(attempt)
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            await db_session.execute(delete(Endpoint).where(Endpoint.id == endpoint.id))
+            await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            await db_session.execute(delete(WebhookEvent).where(WebhookEvent.id == event.id))
+            await db_session.flush()
+
+async def test_lazy_raise_blocks_unloaded_relationship_access(
+    db_session: AsyncSession,
+) -> None:
+    tenant, _ = await _create_tenant_and_endpoint(db_session, suffix="lazy")
+    tenant_id = tenant.id
+    db_session.expunge_all()
+
+    fetched = (
+        await db_session.execute(select(Tenant).where(Tenant.id == tenant_id))
+    ).scalar_one()
+
+    with pytest.raises(InvalidRequestError):
+        _ = fetched.endpoints

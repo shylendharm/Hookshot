@@ -129,3 +129,26 @@ async def test_middleware_passes_through_non_http_scopes() -> None:
     await middleware({"type": "lifespan"}, None, None)  # type: ignore[arg-type]
 
     assert seen_scopes == ["lifespan"]
+
+
+
+@pytest.mark.parametrize(
+    ("raw_header", "expected_header"),
+    [
+        ("  req-trimmed-1  ", "req-trimmed-1"),
+        ("a" * 64, "a" * 64),
+    ],
+)
+async def test_middleware_trims_whitespace_and_accepts_64_char_boundary(
+    raw_header: str,
+    expected_header: str,
+) -> None:
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            "/health/live",
+            headers={CORRELATION_ID_HEADER: raw_header},
+        )
+
+    assert response.status_code == 200
+    assert response.headers[CORRELATION_ID_HEADER] == expected_header
