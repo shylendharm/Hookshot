@@ -8,6 +8,8 @@ from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.ingest import router as ingest_router
+from app.api.v1.management import router as management_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.core.middleware import CorrelationIdMiddleware
@@ -35,6 +37,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(CorrelationIdMiddleware)
+app.include_router(management_router)
+app.include_router(ingest_router)
 
 
 @app.get("/health/live", tags=["health"])

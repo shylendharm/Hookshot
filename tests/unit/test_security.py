@@ -93,8 +93,9 @@ def test_encrypt_and_decrypt_reject_empty_inputs() -> None:
 
 def test_decrypt_rejects_tampered_ciphertext() -> None:
     cipher = encrypt_secret("whsec_super_secret")
-    flipped_char = "A" if cipher[-2] != "A" else "B"
-    tampered = cipher[:-2] + flipped_char + cipher[-1]
+    mid = len(cipher) // 2
+    flipped_char = "A" if cipher[mid] != "A" else "B"
+    tampered = cipher[:mid] + flipped_char + cipher[mid + 1 :]
 
     with pytest.raises(ValueError, match="Invalid or corrupted"):
         decrypt_secret(tampered)
