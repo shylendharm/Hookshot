@@ -6,9 +6,11 @@ import socket
 import time
 
 import httpx
+from redis.asyncio import Redis
 
 from app.core.config import get_settings
 from app.core.logging import configure_logging, reset_correlation_id, set_correlation_id
+from app.core.redis import close_redis, get_redis_client
 from app.db.session import AsyncSessionLocal, engine
 from app.models import EventStatus, WebhookEvent
 from app.services.delivery_service import deliver_event
@@ -30,6 +32,7 @@ async def process_one_event(
     *,
     http_client: httpx.AsyncClient,
     worker_id: str,
+    redis: Redis | None = None,
 ) -> EventStatus:
     """Deliver a single claimed event using its own DB session and correlation context."""
     token = set_correlation_id(event.correlation_id)
@@ -40,6 +43,7 @@ async def process_one_event(
                 http_client=http_client,
                 event=event,
                 worker_id=worker_id,
+                redis=redis,
             )
     finally:
         reset_correlation_id(token)
@@ -52,6 +56,7 @@ async def run_worker_tick(
     batch_size: int = 10,
     reclaim_stale: bool = False,
     lease_seconds: int = 60,
+    redis: Redis | None =  None,
 ) -> int:
     """Execute one poll cycle: optionally reap stale locks, claim batch, and deliver."""
     if reclaim_stale:
@@ -66,7 +71,7 @@ async def run_worker_tick(
 
     results = await asyncio.gather(
         *(
-            process_one_event(event, http_client=http_client, worker_id=worker_id)
+            process_one_event(event, http_client=http_client, worker_id=worker_id, redis = redis,)
             for event in events
         ),
         return_exceptions=True,
@@ -92,15 +97,18 @@ async def run_worker_loop(
     reaper_interval: float = 30.0,
     lease_seconds: int = 60,
     http_client: httpx.AsyncClient | None = None,
+    redis: Redis | None = None,
     worker_id: str | None = None,
 ) -> None:
     """Continuously poll and deliver webhooks until stop_event is set."""
     shutdown = stop_event or asyncio.Event()
     resolved_worker_id = worker_id or default_worker_id()
     owns_client = http_client is None
+    owns_redis = redis is None
     client = http_client or httpx.AsyncClient(
         limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
     )
+    redis_client = redis or get_redis_client()
 
     last_reap_at = 0.0
     logger.info("Worker %s started (batch_size=%d)", resolved_worker_id, batch_size)
@@ -119,9 +127,13 @@ async def run_worker_loop(
                     batch_size=batch_size,
                     reclaim_stale=should_reap,
                     lease_seconds=lease_seconds,
+                    redis=redis_client,
                 )
             except Exception:
-                logger.exception("Worker %s tick failed; continuing after backoff", resolved_worker_id)
+                logger.exception(
+                    "Worker %s tick failed; continuing after backoff",
+                    resolved_worker_id,
+                )
                 processed = 0
 
             if processed == 0 and not shutdown.is_set():
@@ -133,6 +145,8 @@ async def run_worker_loop(
         logger.info("Worker %s shutting down gracefully", resolved_worker_id)
         if owns_client:
             await client.aclose()
+        if owns_redis:
+            await close_redis()
         await engine.dispose()
 
 

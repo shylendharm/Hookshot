@@ -8,6 +8,8 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import encrypt_secret
+from app.core.signing import SIGNATURE_HEADER, verify_webhook_signature
 from app.db.session import engine
 from app.models import DeliveryAttempt, Endpoint, EventStatus, Tenant, WebhookEvent
 from app.services.delivery_service import (
@@ -51,7 +53,7 @@ async def _seed_processing_event(
     endpoint = Endpoint(
         tenant_id=tenant.id,
         url=f"https://receiver.example.com/hook/{suffix}",
-        signing_secret_encrypted="encrypted-secret",
+        signing_secret_encrypted=encrypt_secret(f"whsec_test_{suffix}"),
         timeout_ms=2500,
         is_active=is_active,
     )
@@ -134,6 +136,11 @@ async def test_deliver_event_2xx_marks_delivered_and_sends_canonical_request(
     assert req.headers["x-hookshot-event-type"] == "payment.captured"
     assert req.headers["x-hookshot-delivery-attempt"] == "1"
     assert req.headers["x-source"] == "checkout"
+    assert verify_webhook_signature(
+        secret=f"whsec_test_ok{status_code}",
+        body=req.content,
+        signature_header=req.headers[SIGNATURE_HEADER],
+    )
 
     await db_session.refresh(event)
     assert event.status == EventStatus.DELIVERED.value

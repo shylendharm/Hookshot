@@ -4,26 +4,41 @@ import time
 from datetime import timedelta
 
 import httpx
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.retry import calculate_retry_delay_seconds
+from app.core.security import decrypt_secret
+from app.core.signing import SIGNATURE_HEADER, build_signature_header
 from app.models import DeliveryAttempt, EventStatus, WebhookEvent
+from app.services.circuit_breaker import (
+    check_circuit,
+    record_circuit_failure,
+    record_circuit_success,
+)
+from app.services.rate_limiter import acquire_rate_limit
 
 logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BODY_CHARS = 2000
 MAX_ERROR_MESSAGE_CHARS = 1000
-DEFAULT_RETRY_DELAY_SECONDS = 5
 
 
-def _build_outbound_headers(event: WebhookEvent, attempt_number: int) -> dict[str, str]:
-    """Combine custom headers with authoritative Hookshot delivery headers."""
+def _build_outbound_headers(
+    event: WebhookEvent,
+    attempt_number: int,
+    signature_header: str,
+) -> dict[str, str]:
+    """Combine custom headers with authoritative Hookshot and HMAC headers."""
     headers = {str(key): str(val) for key, val in (event.headers or {}).items()}
     headers["Content-Type"] = "application/json"
     headers["X-Correlation-ID"] = event.correlation_id
     headers["X-Hookshot-Event-ID"] = str(event.id)
     headers["X-Hookshot-Event-Type"] = event.event_type
     headers["X-Hookshot-Delivery-Attempt"] = str(attempt_number)
+    headers[SIGNATURE_HEADER] = signature_header
     return headers
 
 
@@ -50,37 +65,92 @@ def _next_status_for_outcome(
     return EventStatus.FAILED
 
 
+async def _reschedule_without_attempt(
+    db: AsyncSession,
+    *,
+    event: WebhookEvent,
+    delay_ms: int = 0,
+) -> EventStatus:
+    """Release a claimed event back to RETRYING without burning an attempt."""
+    next_retry = func.statement_timestamp()
+    if delay_ms > 0:
+        next_retry = next_retry + timedelta(milliseconds=delay_ms)
+
+    await db.execute(
+        update(WebhookEvent)
+        .where(WebhookEvent.id == event.id)
+        .values(
+            status=EventStatus.RETRYING.value,
+            next_retry_at=next_retry,
+            locked_at=None,
+        )
+    )
+    await db.commit()
+    return EventStatus.RETRYING
+
+
 async def deliver_event(
     *,
     db: AsyncSession,
     http_client: httpx.AsyncClient,
     event: WebhookEvent,
     worker_id: str,
+    redis: Redis | None = None,
 ) -> EventStatus:
-    """Dispatch one claimed event via HTTP POST and record the attempt atomically."""
+    """Dispatch one claimed event with circuit breaker, rate limit, HMAC, and backoff."""
     if event.endpoint is None:
         raise ValueError("WebhookEvent.endpoint must be loaded before delivery")
 
     if not event.endpoint.is_active:
-        await db.execute(
-            update(WebhookEvent)
-            .where(WebhookEvent.id == event.id)
-            .values(
-                status=EventStatus.RETRYING.value,
-                next_retry_at=func.statement_timestamp(),
-                locked_at=None,
+        return await _reschedule_without_attempt(db, event=event)
+
+    if redis is not None:
+        try:
+            cb_result = await check_circuit(redis, endpoint_id=event.endpoint.id)
+        except (RedisError, OSError) as exc:
+            logger.warning("Circuit breaker check failed open for %s: %s", event.endpoint.id, exc)
+        else:
+            if not cb_result.allowed:
+                logger.info(
+                    "Circuit %s blocked delivery for endpoint %s (retry_after_ms=%d)",
+                    cb_result.state.value,
+                    event.endpoint.id,
+                    cb_result.retry_after_ms,
+                )
+                return await _reschedule_without_attempt(
+                    db, event=event, delay_ms=cb_result.retry_after_ms
+                )
+
+        try:
+            rate_result = await acquire_rate_limit(
+                redis,
+                endpoint_id=event.endpoint.id,
+                limit=event.endpoint.rate_limit_per_sec,
             )
-        )
-        await db.commit()
-        return EventStatus.RETRYING
+        except (RedisError, OSError) as exc:
+            logger.warning("Rate limiter check failed open for %s: %s", event.endpoint.id, exc)
+        else:
+            if not rate_result.allowed:
+                logger.info(
+                    "Rate limit reached for endpoint %s (%d/%d; retry_after_ms=%d)",
+                    event.endpoint.id,
+                    rate_result.current_count,
+                    rate_result.limit,
+                    rate_result.retry_after_ms,
+                )
+                return await _reschedule_without_attempt(
+                    db, event=event, delay_ms=rate_result.retry_after_ms
+                )
 
     attempt_number = event.attempt_count + 1
     body_bytes = json.dumps(
         event.payload,
         separators=(",", ":"),
         sort_keys=True,
-    ).encode("utf-8")
-    outbound_headers = _build_outbound_headers(event, attempt_number)
+    ).encode()
+    raw_secret = decrypt_secret(event.endpoint.signing_secret_encrypted)
+    signature_header = build_signature_header(secret=raw_secret, body=body_bytes)
+    outbound_headers = _build_outbound_headers(event, attempt_number, signature_header)
     timeout = httpx.Timeout(event.endpoint.timeout_ms / 1000.0)
 
     http_status_code: int | None = None
@@ -118,6 +188,19 @@ async def deliver_event(
         max_attempts=event.max_attempts,
     )
 
+    if redis is not None:
+        try:
+            if next_status == EventStatus.DELIVERED:
+                await record_circuit_success(redis, endpoint_id=event.endpoint.id)
+            else:
+                await record_circuit_failure(redis, endpoint_id=event.endpoint.id)
+        except (RedisError, OSError) as exc:
+            logger.warning(
+                "Circuit breaker state update failed for %s: %s",
+                event.endpoint.id,
+                exc,
+            )
+
     attempt = DeliveryAttempt(
         event_id=event.id,
         attempt_number=attempt_number,
@@ -135,8 +218,9 @@ async def deliver_event(
         "locked_at": None,
     }
     if next_status == EventStatus.RETRYING:
+        delay_seconds = calculate_retry_delay_seconds(attempt_number)
         event_updates["next_retry_at"] = func.statement_timestamp() + timedelta(
-            seconds=DEFAULT_RETRY_DELAY_SECONDS
+            seconds=delay_seconds
         )
 
     await db.execute(
