@@ -7,7 +7,16 @@ from sqlalchemy.exc import IntegrityError, InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import engine
-from app.models import DeliveryAttempt, Endpoint, EventStatus, Tenant, WebhookEvent
+from app.models import (
+    AIDiagnosis,
+    DeliveryAttempt,
+    Endpoint,
+    EventStatus,
+    FailureCategory,
+    ReplaySafety,
+    Tenant,
+    WebhookEvent,
+)
 
 
 @pytest.fixture
@@ -57,6 +66,7 @@ async def test_all_tables_and_partial_indexes_exist(db_session: AsyncSession) ->
     )
     tables = set(tables_result.scalars().all())
     assert {
+        "ai_diagnoses",
         "alembic_version",
         "delivery_attempts",
         "endpoints",
@@ -332,3 +342,88 @@ async def test_lazy_raise_blocks_unloaded_relationship_access(
 
     with pytest.raises(InvalidRequestError):
         _ = fetched.endpoints
+
+async def test_ai_diagnoses_constraints_and_one_to_one_uniqueness(
+    db_session: AsyncSession,
+) -> None:
+    _, endpoint = await _create_tenant_and_endpoint(db_session, suffix="ai")
+    event = WebhookEvent(
+        endpoint_id=endpoint.id,
+        correlation_id="corr-ai-1",
+        event_type="payment.failed",
+        payload={"amount": 100},
+        status=EventStatus.FAILED.value,
+    )
+    db_session.add(event)
+    await db_session.flush()
+
+    diag = AIDiagnosis(
+        event_id=event.id,
+        failure_category=FailureCategory.DESTINATION_UNAVAILABLE.value,
+        replay_safety=ReplaySafety.SAFE_TO_REPLAY.value,
+        root_cause="Receiver returned 503",
+        suggested_fix="Wait for server recovery and replay",
+        model_name="gemini-2.5-flash",
+    )
+    db_session.add(diag)
+    await db_session.flush()
+
+    # Second diagnosis for the same event violates 1:1 uniqueness
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                AIDiagnosis(
+                    event_id=event.id,
+                    failure_category=FailureCategory.UNKNOWN.value,
+                    replay_safety=ReplaySafety.DO_NOT_REPLAY.value,
+                    root_cause="Duplicate",
+                    suggested_fix="None",
+                    model_name="gemini-2.5-flash",
+                )
+            )
+            await db_session.flush()
+
+    # Invalid category and replay_safety rejected by CHECK constraints
+    ev2 = WebhookEvent(
+        endpoint_id=endpoint.id,
+        correlation_id="corr-ai-2",
+        event_type="payment.failed",
+        payload={"amount": 200},
+        status=EventStatus.FAILED.value,
+    )
+    db_session.add(ev2)
+    await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                AIDiagnosis(
+                    event_id=ev2.id,
+                    failure_category="BAD_CATEGORY",
+                    replay_safety=ReplaySafety.SAFE_TO_REPLAY.value,
+                    root_cause="x",
+                    suggested_fix="y",
+                    model_name="gemini-2.5-flash",
+                )
+            )
+            await db_session.flush()
+
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            db_session.add(
+                AIDiagnosis(
+                    event_id=ev2.id,
+                    failure_category=FailureCategory.UNKNOWN.value,
+                    replay_safety="BAD_SAFETY",
+                    root_cause="x",
+                    suggested_fix="y",
+                    model_name="gemini-2.5-flash",
+                )
+            )
+            await db_session.flush()
+
+    # ON DELETE RESTRICT blocks deleting event when ai_diagnosis exists
+    with pytest.raises(IntegrityError):
+        async with db_session.begin_nested():
+            await db_session.execute(delete(WebhookEvent).where(WebhookEvent.id == event.id))
+            await db_session.flush()

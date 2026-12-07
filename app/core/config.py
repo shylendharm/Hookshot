@@ -27,6 +27,10 @@ class Settings(BaseSettings):
 
     ENCRYPTION_KEY: str
 
+    GEMINI_API_KEY: str | None = None
+    GEMINI_MODEL: str ="gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=60.0)
+
     @field_validator("DATABASE_URL")
     @classmethod
     def validate_async_database_url(cls, value: str) -> str:
@@ -42,6 +46,14 @@ class Settings(BaseSettings):
         except Exception as exc:
             raise ValueError("ENCRYPTION_KEY must be a valid URL-safe base64 Fernet key") from exc
         return value
+
+    @field_validator("GEMINI_API_KEY")
+    @classmethod
+    def normalize_optional_gemini_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned if cleaned else None
 
 
 @lru_cache
