@@ -63,7 +63,7 @@ def test_settings_normalizes_optional_gemini_key(
     )
 
     assert settings.GEMINI_API_KEY == expected_key
-    assert settings.GEMINI_MODEL == "gemini-2.5-flash"
+    assert settings.GEMINI_MODEL == "gemini-3.5-flash-lite"
     assert settings.GEMINI_TIMEOUT_SECONDS == 10.0
 
 

@@ -1,4 +1,5 @@
 import uuid
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import select
@@ -15,6 +16,8 @@ from app.schemas.management import (
     EndpointCreateResponse,
     EndpointResponse,
     EndpointUpdateRequest,
+    SecretRotateRequest,
+    SecretRotateResponse,
     TenantCreateRequest,
     TenantCreateResponse,
     TenantResponse,
@@ -98,6 +101,7 @@ async def create_endpoint(
         tenant_id=tenant.id,
         url=payload.url,
         signing_secret_encrypted=encrypted_secret,
+        subscribed_events=payload.subscribed_events,
         rate_limit_per_sec=payload.rate_limit_per_sec,
         timeout_ms=payload.timeout_ms,
     )
@@ -112,6 +116,8 @@ async def create_endpoint(
         rate_limit_per_sec=endpoint.rate_limit_per_sec,
         timeout_ms=endpoint.timeout_ms,
         is_active=endpoint.is_active,
+        subscribed_events=endpoint.subscribed_events,
+        secret_grace_until=endpoint.secret_grace_until,
         created_at=endpoint.created_at,
         updated_at=endpoint.updated_at,
         signing_secret=raw_secret,
@@ -161,3 +167,35 @@ async def update_endpoint(
     await db.commit()
     await db.refresh(endpoint)
     return EndpointResponse.model_validate(endpoint)
+
+@router.post("/endpoints/{endpoint_id}/rotate-secret", response_model=SecretRotateResponse)
+async def rotate_endpoint_secret(
+    endpoint_id: uuid.UUID,
+    tenant: CurrentTenant,
+    db: DBSession,
+    payload: SecretRotateRequest | None = None,
+) -> SecretRotateResponse:
+    """Rotate an endpoint signing secret with an optional zero-downtime grace window."""
+    endpoint = await _get_owned_endpoint(db, endpoint_id, tenant.id)
+    config = payload or SecretRotateRequest()
+    new_secret = generate_signing_secret()
+    new_encrypted = encrypt_secret(new_secret)
+
+    if config.grace_period_seconds > 0:
+        endpoint.previous_signing_secret_encrypted = endpoint.signing_secret_encrypted
+        endpoint.secret_grace_until = datetime.now(UTC) + timedelta(
+            seconds=config.grace_period_seconds
+        )
+    else:
+        endpoint.previous_signing_secret_encrypted = None
+        endpoint.secret_grace_until = None
+
+    endpoint.signing_secret_encrypted = new_encrypted
+    await db.commit()
+    await db.refresh(endpoint)
+
+    return SecretRotateResponse(
+        endpoint_id=endpoint.id,
+        signing_secret=new_secret,
+        secret_grace_until=endpoint.secret_grace_until,
+    )

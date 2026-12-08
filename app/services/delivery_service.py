@@ -1,7 +1,7 @@
 import json
 import logging
 import time
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from redis.asyncio import Redis
@@ -9,7 +9,7 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.retry import calculate_retry_delay_seconds
+from app.core.retry import calculate_retry_delay_seconds, parse_retry_after_seconds
 from app.core.security import decrypt_secret
 from app.core.signing import SIGNATURE_HEADER, build_signature_header
 from app.models import DeliveryAttempt, EventStatus, WebhookEvent
@@ -149,13 +149,26 @@ async def deliver_event(
         sort_keys=True,
     ).encode()
     raw_secret = decrypt_secret(event.endpoint.signing_secret_encrypted)
-    signature_header = build_signature_header(secret=raw_secret, body=body_bytes)
+    previous_secret: str | None = None
+    if (
+        event.endpoint.previous_signing_secret_encrypted
+        and event.endpoint.secret_grace_until is not None
+        and datetime.now(UTC) < event.endpoint.secret_grace_until
+    ):
+        previous_secret = decrypt_secret(event.endpoint.previous_signing_secret_encrypted)
+
+    signature_header = build_signature_header(
+        secret=raw_secret,
+        body=body_bytes,
+        previous_secret=previous_secret,
+    )
     outbound_headers = _build_outbound_headers(event, attempt_number, signature_header)
     timeout = httpx.Timeout(event.endpoint.timeout_ms / 1000.0)
 
     http_status_code: int | None = None
     response_body: str | None = None
     error_message: str | None = None
+    retry_after_header: str | None = None
 
     started_at = time.perf_counter()
     try:
@@ -167,6 +180,7 @@ async def deliver_event(
             follow_redirects=False,
         )
         http_status_code = response.status_code
+        retry_after_header = response.headers.get("Retry-After")
         response_body = _truncate(response.text, MAX_RESPONSE_BODY_CHARS)
         if not (200 <= response.status_code < 300):
             error_message = f"Destination returned HTTP {response.status_code}"
@@ -219,6 +233,10 @@ async def deliver_event(
     }
     if next_status == EventStatus.RETRYING:
         delay_seconds = calculate_retry_delay_seconds(attempt_number)
+        if http_status_code in (429, 503):
+            retry_after_seconds = parse_retry_after_seconds(retry_after_header)
+            if retry_after_seconds is not None:
+                delay_seconds = max(delay_seconds, retry_after_seconds)
         event_updates["next_retry_at"] = func.statement_timestamp() + timedelta(
             seconds=delay_seconds
         )

@@ -26,11 +26,15 @@ def build_signature_header(
     secret: str,
     body: bytes,
     timestamp: int | None = None,
+    previous_secret: str | None = None,
 ) -> str:
-    """Build an X-Hookshot-Signature header formatted as 't=<ts>,v1=<hex>'."""
+    """Build an X-Hookshot-Signature header formatted as 't=<ts>,v1=<hex>[,v1=<old>]'."""
     ts = int(time.time()) if timestamp is None else timestamp
-    signature = compute_signature(secret, ts, body)
-    return f"t={ts},v1={signature}"
+    signatures = [compute_signature(secret, ts, body)]
+    if previous_secret and previous_secret != secret:
+        signatures.append(compute_signature(previous_secret, ts, body))
+    sig_parts = ",".join(f"v1={sig}" for sig in signatures)
+    return f"t={ts},{sig_parts}"
 
 
 def parse_signature_header(header_value: str) -> tuple[int, list[str]]:

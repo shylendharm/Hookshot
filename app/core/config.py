@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     ENCRYPTION_KEY: str
 
     GEMINI_API_KEY: str | None = None
-    GEMINI_MODEL: str ="gemini-2.5-flash"
+    GEMINI_MODEL: str ="gemini-3.5-flash-lite"
     GEMINI_TIMEOUT_SECONDS: float = Field(default=10.0, gt=0.0, le=60.0)
 
     @field_validator("DATABASE_URL")

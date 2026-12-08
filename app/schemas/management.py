@@ -6,6 +6,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.config import get_settings
+from app.core.subscriptions import normalize_subscribed_events
 
 
 def validate_webhook_url(raw_url: str) -> str:
@@ -81,11 +82,17 @@ class EndpointCreateRequest(BaseModel):
     url: str
     rate_limit_per_sec: int = Field(default=50, ge=1, le=10000)
     timeout_ms: int = Field(default=5000, ge=100, le=30000)
+    subscribed_events: list[str] = Field(default_factory=list)
 
     @field_validator("url")
     @classmethod
     def check_url(cls, value: str) -> str:
         return validate_webhook_url(value)
+
+    @field_validator("subscribed_events")
+    @classmethod
+    def check_subscribed_events(cls, value: list[str]) -> list[str]:
+        return normalize_subscribed_events(value)
 
 
 class EndpointUpdateRequest(BaseModel):
@@ -95,6 +102,7 @@ class EndpointUpdateRequest(BaseModel):
     rate_limit_per_sec: int | None = Field(default=None, ge=1, le=10000)
     timeout_ms: int | None = Field(default=None, ge=100, le=30000)
     is_active: bool | None = None
+    subscribed_events: list[str] | None = None
 
     @field_validator("url")
     @classmethod
@@ -103,9 +111,16 @@ class EndpointUpdateRequest(BaseModel):
             return None
         return validate_webhook_url(value)
 
+    @field_validator("subscribed_events")
+    @classmethod
+    def check_optional_subscribed_events(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return normalize_subscribed_events(value)
+
 
 class EndpointResponse(BaseModel):
-    """Public endpoint representation (never exposes encrypted signing secret)."""
+    """Public endpoint representation (never exposes encrypted signing secrets)."""
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -115,6 +130,8 @@ class EndpointResponse(BaseModel):
     rate_limit_per_sec: int
     timeout_ms: int
     is_active: bool
+    subscribed_events: list[str]
+    secret_grace_until: datetime | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -123,3 +140,17 @@ class EndpointCreateResponse(EndpointResponse):
     """Returned once on endpoint creation with the plaintext HMAC signing secret."""
 
     signing_secret: str
+
+
+class SecretRotateRequest(BaseModel):
+    """Optional grace window when rotating an endpoint signing secret."""
+
+    grace_period_seconds: int = Field(default=86400, ge=0, le=604800)
+
+
+class SecretRotateResponse(BaseModel):
+    """Returned once on secret rotation with the new plaintext secret."""
+
+    endpoint_id: uuid.UUID
+    signing_secret: str
+    secret_grace_until: datetime | None = None

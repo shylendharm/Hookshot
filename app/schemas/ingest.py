@@ -69,11 +69,12 @@ class IngestEventRequest(BaseModel):
 
 
 class IngestEventResponse(BaseModel):
-    """202 Accepted acknowledgment returned after durable PostgreSQL commit."""
+    """202 Accepted acknowledgment returned after durable commit or filter."""
 
-    event_id: uuid.UUID
+    event_id: uuid.UUID | None = None
     endpoint_id: uuid.UUID
     correlation_id: str
-    status: EventStatus
-    deduplicated: bool
-    created_at: datetime
+    status: EventStatus | None = None
+    deduplicated: bool = False
+    filtered: bool = False
+    created_at: datetime | None = None

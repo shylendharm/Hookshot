@@ -128,3 +128,31 @@ def test_signing_helpers_reject_invalid_arguments() -> None:
             signature_header="t=1,v1=a",
             tolerance_seconds=-1,
         )
+
+def test_build_signature_header_supports_dual_secret_rotation() -> None:
+    body = b'{"event":"invoice.paid"}'
+    header = build_signature_header(
+        secret="whsec_new_key",
+        previous_secret="whsec_old_key",
+        body=body,
+        timestamp=3000,
+    )
+
+    assert verify_webhook_signature(
+        secret="whsec_new_key",
+        body=body,
+        signature_header=header,
+        current_timestamp=3010,
+    )
+    assert verify_webhook_signature(
+        secret="whsec_old_key",
+        body=body,
+        signature_header=header,
+        current_timestamp=3010,
+    )
+    assert not verify_webhook_signature(
+        secret="whsec_unrelated",
+        body=body,
+        signature_header=header,
+        current_timestamp=3010,
+    )

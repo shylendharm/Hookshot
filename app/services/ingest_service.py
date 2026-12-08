@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.subscriptions import matches_subscribed_events
 from app.models import Endpoint, EventStatus, WebhookEvent
 from app.schemas.ingest import IngestEventRequest, IngestEventResponse
 
@@ -41,6 +42,22 @@ async def ingest_webhook_event(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Endpoint is paused and cannot accept new events",
+        )
+    if not matches_subscribed_events(payload_data.event_type, endpoint.subscribed_events):
+        logger.info(
+            "Filtered event_type=%s for endpoint %s (subscribed_events=%s)",
+            payload_data.event_type,
+            endpoint.id,
+            endpoint.subscribed_events,
+        )
+        return IngestEventResponse(
+            event_id=None,
+            endpoint_id=endpoint.id,
+            correlation_id=correlation_id,
+            status=None,
+            deduplicated=False,
+            filtered=True,
+            created_at=None,
         )
 
     insert_stmt = (
