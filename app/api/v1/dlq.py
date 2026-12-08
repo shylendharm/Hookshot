@@ -4,11 +4,13 @@ from typing import Annotated
 from fastapi import APIRouter, Query
 
 from app.api.deps import CurrentTenant, DBSession
+from app.schemas.ai_triage import AIDiagnosisResponse
 from app.schemas.dlq import (
     DLQEventDetailResponse,
     DLQListResponse,
     DLQReplayResponse,
 )
+from app.services.ai_triage_service import diagnose_dlq_event
 from app.services.dlq_service import (
     get_dlq_event_detail,
     list_dlq_events,
@@ -61,4 +63,19 @@ async def replay_event(
         db=db,
         tenant_id=tenant.id,
         event_id=event_id,
+    )
+
+@router.post("/{event_id}/diagnose", response_model=AIDiagnosisResponse)
+async def diagnose_event(
+    event_id: uuid.UUID,
+    tenant: CurrentTenant,
+    db: DBSession,
+    refresh: Annotated[bool, Query()] = False,
+) -> AIDiagnosisResponse:
+    """Run PII-redacted AI root-cause diagnosis for a FAILED DLQ event."""
+    return await diagnose_dlq_event(
+        db=db,
+        tenant_id=tenant.id,
+        event_id=event_id,
+        refresh=refresh,
     )
