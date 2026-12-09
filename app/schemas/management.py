@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.core.config import get_settings
 from app.core.subscriptions import normalize_subscribed_events
+from app.services.circuit_breaker import CircuitState
 
 
 def validate_webhook_url(raw_url: str) -> str:
@@ -154,3 +155,13 @@ class SecretRotateResponse(BaseModel):
     endpoint_id: uuid.UUID
     signing_secret: str
     secret_grace_until: datetime | None = None
+
+class CircuitStatusResponse(BaseModel):
+    """Live Redis circuit breaker snapshot for an owned endpoint."""
+
+    endpoint_id: uuid.UUID
+    state: CircuitState
+    failures: int
+    opened_until_ms: int
+    probe_inflight: bool
+    redis_available: bool = True

@@ -4,16 +4,14 @@ import uuid
 from fastapi import HTTPException, status
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
 from app.models import Endpoint, EventStatus, WebhookEvent
 from app.schemas.dlq import (
-    DeliveryAttemptResponse,
     DLQEventDetailResponse,
-    DLQEventSummary,
     DLQListResponse,
     DLQReplayResponse,
 )
+from app.services.event_service import get_tenant_event_detail, list_tenant_events
 
 logger = logging.getLogger(__name__)
 
@@ -29,43 +27,19 @@ async def list_dlq_events(
     offset: int = 0,
 ) -> DLQListResponse:
     """List FAILED DLQ events scoped to the authenticated tenant, newest first."""
-    if limit < 1 or limit > 100:
-        raise ValueError("limit must be between 1 and 100")
-    if offset < 0:
-        raise ValueError("offset must be non-negative")
-
-    filters = [
-        Endpoint.tenant_id == tenant_id,
-        WebhookEvent.status == EventStatus.FAILED.value,
-    ]
-    if endpoint_id is not None:
-        filters.append(WebhookEvent.endpoint_id == endpoint_id)
-
-    total = (
-        await db.execute(
-            select(func.count())
-            .select_from(WebhookEvent)
-            .join(Endpoint, WebhookEvent.endpoint_id == Endpoint.id)
-            .where(*filters)
-        )
-    ).scalar_one()
-
-    events = (
-        await db.execute(
-            select(WebhookEvent)
-            .join(Endpoint, WebhookEvent.endpoint_id == Endpoint.id)
-            .where(*filters)
-            .order_by(WebhookEvent.created_at.desc(), WebhookEvent.sequence_id.desc())
-            .limit(limit)
-            .offset(offset)
-        )
-    ).scalars().all()
-
-    return DLQListResponse(
-        items=[DLQEventSummary.model_validate(ev) for ev in events],
-        total=total,
+    events_page = await list_tenant_events(
+        db=db,
+        tenant_id=tenant_id,
+        status_filter=EventStatus.FAILED,
+        endpoint_id=endpoint_id,
         limit=limit,
         offset=offset,
+    )
+    return DLQListResponse(
+        items=events_page.items,
+        total=events_page.total,
+        limit=events_page.limit,
+        offset=events_page.offset,
     )
 
 
@@ -76,41 +50,12 @@ async def get_dlq_event_detail(
     event_id: uuid.UUID,
 ) -> DLQEventDetailResponse:
     """Return full event payload, metadata, and chronological attempt history."""
-    event = (
-        await db.execute(
-            select(WebhookEvent)
-            .join(Endpoint, WebhookEvent.endpoint_id == Endpoint.id)
-            .options(selectinload(WebhookEvent.attempts))
-            .where(
-                WebhookEvent.id == event_id,
-                Endpoint.tenant_id == tenant_id,
-            )
-        )
-    ).scalar_one_or_none()
-
-    if event is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Event not found",
-        )
-
-    ordered_attempts = sorted(event.attempts, key=lambda a: a.attempt_number)
-    return DLQEventDetailResponse(
-        id=event.id,
-        endpoint_id=event.endpoint_id,
-        correlation_id=event.correlation_id,
-        ordering_key=event.ordering_key,
-        event_type=event.event_type,
-        status=EventStatus(event.status),
-        attempt_count=event.attempt_count,
-        max_attempts=event.max_attempts,
-        created_at=event.created_at,
-        updated_at=event.updated_at,
-        payload=event.payload,
-        headers=event.headers,
-        attempts=[DeliveryAttemptResponse.model_validate(a) for a in ordered_attempts],
+    detail = await get_tenant_event_detail(
+        db=db,
+        tenant_id=tenant_id,
+        event_id=event_id,
     )
-
+    return DLQEventDetailResponse(**detail.model_dump(exclude={"ai_diagnosis"}))
 
 async def replay_dlq_event(
     *,

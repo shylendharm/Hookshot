@@ -4,11 +4,13 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, Response, status
+from fastapi.middleware.cors import CORSMiddleware
 from redis.asyncio import Redis
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dlq import router as dlq_router
+from app.api.v1.events import router as events_router
 from app.api.v1.ingest import router as ingest_router
 from app.api.v1.management import router as management_router
 from app.api.v1.providers import router as providers_router
@@ -38,11 +40,33 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+if settings.APP_ENV != "production":
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
+        ],
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "Idempotency-Key",
+            "X-Correlation-ID",
+        ],
+        expose_headers=["X-Correlation-ID"],
+    )
 app.add_middleware(CorrelationIdMiddleware)
 app.include_router(management_router)
 app.include_router(ingest_router)
 app.include_router(dlq_router)
 app.include_router(providers_router)
+app.include_router(events_router)
 
 
 @app.get("/health/live", tags=["health"])

@@ -293,3 +293,129 @@ async def test_event_type_subscription_filtering_on_native_and_provider_ingest(
     )
     assert now_accepted.status_code == 202
     assert now_accepted.json()["filtered"] is False
+
+
+
+async def test_rotation_defaults_consecutive_eviction_and_subscription_bounds(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    t_resp = await client.post("/api/v1/tenants", json={"name": "EdgeBounds Corp"})
+    key = t_resp.json()["api_key"]
+    auth = {"Authorization": f"Bearer {key}"}
+
+    # Subscription validation bounds -> 422
+    assert (
+        await client.post(
+            "/api/v1/endpoints",
+            headers=auth,
+            json={
+                "url": "https://edge.example.com/1",
+                "subscribed_events": [f"evt.{i}" for i in range(51)],
+            },
+        )
+    ).status_code == 422
+    assert (
+        await client.post(
+            "/api/v1/endpoints",
+            headers=auth,
+            json={
+                "url": "https://edge.example.com/1",
+                "subscribed_events": ["a" * 129],
+            },
+        )
+    ).status_code == 422
+    assert (
+        await client.post(
+            "/api/v1/endpoints",
+            headers=auth,
+            json={
+                "url": "https://edge.example.com/1",
+                "subscribed_events": ["bad event"],
+            },
+        )
+    ).status_code == 422
+
+    # Case-sensitive pattern matching: "Payment.Captured" != "payment.*"
+    ep_resp = await client.post(
+        "/api/v1/endpoints",
+        headers=auth,
+        json={"url": "https://edge.example.com/hook", "subscribed_events": ["payment.*"]},
+    )
+    assert ep_resp.status_code == 201
+    ep_id = ep_resp.json()["id"]
+    secret_v1 = ep_resp.json()["signing_secret"]
+
+    mismatch_case = await client.post(
+        f"/api/v1/ingest/{ep_id}",
+        headers=auth,
+        json={"event_type": "Payment.Captured", "payload": {"id": 1}},
+    )
+    assert mismatch_case.status_code == 202
+    assert mismatch_case.json()["filtered"] is True
+
+    # Invalid grace bounds -> 422
+    assert (
+        await client.post(
+            f"/api/v1/endpoints/{ep_id}/rotate-secret",
+            headers=auth,
+            json={"grace_period_seconds": -1},
+        )
+    ).status_code == 422
+    assert (
+        await client.post(
+            f"/api/v1/endpoints/{ep_id}/rotate-secret",
+            headers=auth,
+            json={"grace_period_seconds": 604801},
+        )
+    ).status_code == 422
+
+    # Rotate with NO body -> defaults to 24h grace window
+    rot_default = await client.post(f"/api/v1/endpoints/{ep_id}/rotate-secret", headers=auth)
+    assert rot_default.status_code == 200
+    secret_v2 = rot_default.json()["signing_secret"]
+    assert rot_default.json()["secret_grace_until"] is not None
+
+    # Consecutive rotation (v1 -> v2 -> v3) evicts v1 so only v2 and v3 verify
+    rot_second = await client.post(f"/api/v1/endpoints/{ep_id}/rotate-secret", headers=auth)
+    assert rot_second.status_code == 200
+    secret_v3 = rot_second.json()["signing_secret"]
+
+    # Switch endpoint to catch-all so test event queues cleanly
+    await client.patch(
+        f"/api/v1/endpoints/{ep_id}",
+        headers=auth,
+        json={"subscribed_events": []},
+    )
+    ing = await client.post(
+        f"/api/v1/ingest/{ep_id}",
+        headers=auth,
+        json={"event_type": "payment.captured", "payload": {"ok": True}},
+    )
+    ev = (
+        await db_session.execute(
+            select(WebhookEvent)
+            .options(selectinload(WebhookEvent.endpoint))
+            .where(WebhookEvent.id == uuid.UUID(ing.json()["event_id"]))
+        )
+    ).scalar_one()
+
+    captured: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.headers[SIGNATURE_HEADER], request.content))
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http_client:
+        await deliver_event(
+            db=db_session,
+            http_client=http_client,
+            event=ev,
+            worker_id="edge-w1",
+            redis=None,
+        )
+
+    sig_hdr, body = captured[0]
+    assert verify_webhook_signature(secret=secret_v3, body=body, signature_header=sig_hdr)
+    assert verify_webhook_signature(secret=secret_v2, body=body, signature_header=sig_hdr)
+    assert not verify_webhook_signature(secret=secret_v1, body=body, signature_header=sig_hdr)

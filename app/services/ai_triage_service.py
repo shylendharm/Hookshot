@@ -35,6 +35,11 @@ logger = logging.getLogger(__name__)
 _SYSTEM_INSTRUCTION = (
     "You are a Senior Site Reliability Engineer triaging failed webhook deliveries. "
     "Analyze the redacted webhook metadata, payload structure, and delivery attempt logs. "
+    "Choose replay_safety strictly using these rules: "
+    "FIX_ENDPOINT_CONFIG for 401/403 auth or HMAC signature mismatches and 404/3xx wrong URLs; "
+    "FIX_PAYLOAD_FIRST for 400/422 payload or schema validation errors; "
+    "SAFE_TO_REPLAY for 5xx upstream outages, 429 rate limits, timeouts, or network errors; "
+    "DO_NOT_REPLAY for 410 Gone or permanently rejected events. "
     "Respond concisely with exact root cause and actionable fix."
 )
 

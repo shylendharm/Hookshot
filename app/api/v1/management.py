@@ -1,10 +1,12 @@
+import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, HTTPException, status
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
-from app.api.deps import CurrentTenant, DBSession
+from app.api.deps import CurrentTenant, DBSession, RedisClient
 from app.core.security import (
     encrypt_secret,
     generate_api_key,
@@ -12,6 +14,7 @@ from app.core.security import (
 )
 from app.models import Endpoint, Tenant
 from app.schemas.management import (
+    CircuitStatusResponse,
     EndpointCreateRequest,
     EndpointCreateResponse,
     EndpointResponse,
@@ -22,9 +25,14 @@ from app.schemas.management import (
     TenantCreateResponse,
     TenantResponse,
 )
+from app.services.circuit_breaker import (
+    CircuitState,
+    get_circuit_status,
+    record_circuit_success,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["management"])
-
+logger = logging.getLogger(__name__)
 
 async def _get_owned_endpoint(
     db: DBSession,
@@ -198,4 +206,65 @@ async def rotate_endpoint_secret(
         endpoint_id=endpoint.id,
         signing_secret=new_secret,
         secret_grace_until=endpoint.secret_grace_until,
+    )
+
+
+
+@router.get("/endpoints/{endpoint_id}/circuit", response_model=CircuitStatusResponse)
+async def get_endpoint_circuit(
+    endpoint_id: uuid.UUID,
+    tenant: CurrentTenant,
+    db: DBSession,
+    redis: RedisClient,
+) -> CircuitStatusResponse:
+    """Return the live Redis circuit breaker state for an owned endpoint."""
+    endpoint = await _get_owned_endpoint(db, endpoint_id, tenant.id)
+    try:
+        snapshot = await get_circuit_status(redis, endpoint_id=endpoint.id)
+    except (RedisError, OSError) as exc:
+        logger.warning("Redis unavailable reading circuit for %s: %s", endpoint.id, exc)
+        return CircuitStatusResponse(
+            endpoint_id=endpoint.id,
+            state=CircuitState.CLOSED,
+            failures=0,
+            opened_until_ms=0,
+            probe_inflight=False,
+            redis_available=False,
+        )
+
+    return CircuitStatusResponse(
+        endpoint_id=endpoint.id,
+        state=snapshot.state,
+        failures=snapshot.failures,
+        opened_until_ms=snapshot.opened_until_ms,
+        probe_inflight=snapshot.probe_inflight,
+        redis_available=True,
+    )
+
+
+@router.post("/endpoints/{endpoint_id}/circuit/reset", response_model=CircuitStatusResponse)
+async def reset_endpoint_circuit(
+    endpoint_id: uuid.UUID,
+    tenant: CurrentTenant,
+    db: DBSession,
+    redis: RedisClient,
+) -> CircuitStatusResponse:
+    """Manually reset an endpoint circuit breaker back to CLOSED."""
+    endpoint = await _get_owned_endpoint(db, endpoint_id, tenant.id)
+    try:
+        await record_circuit_success(redis, endpoint_id=endpoint.id)
+    except (RedisError, OSError) as exc:
+        logger.warning("Redis unavailable resetting circuit for %s: %s", endpoint.id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Redis unavailable; cannot reset circuit state",
+        ) from exc
+
+    return CircuitStatusResponse(
+        endpoint_id=endpoint.id,
+        state=CircuitState.CLOSED,
+        failures=0,
+        opened_until_ms=0,
+        probe_inflight=False,
+        redis_available=True,
     )

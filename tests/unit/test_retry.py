@@ -148,3 +148,12 @@ def test_effective_retry_delay_respects_retry_after_only_on_429_and_503() -> Non
         rng=random.Random(7),
     )
     assert 0.0 <= delay_500 <= 5.0
+
+
+
+def test_parse_retry_after_handles_floats_negative_inf_and_naive_http_date() -> None:
+    now = datetime(2026, 12, 8, 12, 0, 0, tzinfo=UTC)
+    assert parse_retry_after_seconds("12.5") == pytest.approx(12.5)
+    assert parse_retry_after_seconds("-inf") is None
+    # RFC date without explicit tz offset should still parse safely as UTC
+    assert parse_retry_after_seconds("Tue, 08 Dec 2026 12:01:00", now=now) == pytest.approx(60.0)
