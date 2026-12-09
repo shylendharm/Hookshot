@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hookshot — Webhook Reliability Control Plane</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link rel="stylesheet"
+        href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/app.js" defer></script>
+</head>
+
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand-group">
+                <div class="brand-mark" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
+                    </svg>
+                </div>
+                <div>
+                    <span class="brand-title">Hookshot</span>
+                    <span class="brand-sub">Reliability Gateway</span>
+                </div>
+                <span id="health-pill" class="health-pill" title="PostgreSQL and Redis readiness">
+                    <span id="health-dot" class="dot dot-muted"></span>
+                    <span id="health-label">Checking...</span>
+                </span>
+            </div>
+
+            <div class="topbar-controls">
+                <div class="refresh-control">
+                    <label for="refresh-interval" class="sr-only">Auto-refresh interval</label>
+                    <select id="refresh-interval" class="input input-sm">
+                        <option value="0">Auto: Off</option>
+                        <option value="3000" selected>Auto: 3s</option>
+                        <option value="10000">Auto: 10s</option>
+                    </select>
+                    <button id="refresh-now-btn" type="button" class="btn btn-ghost btn-sm" title="Refresh now">
+                        Refresh
+                    </button>
+                </div>
+
+                <div id="auth-disconnected" class="auth-bar">
+                    <label for="api-key-input" class="sr-only">Tenant API key</label>
+                    <input id="api-key-input" type="text" class="input input-sm input-key input-secret"
+                        placeholder="Paste hk_live_... API key" autocomplete="off" spellcheck="false"
+                        data-lpignore="true" />
+                    <button id="connect-key-btn" type="button" class="btn btn-primary btn-sm">Connect</button>
+                    <button id="open-tenant-modal-btn" type="button" class="btn btn-secondary btn-sm">
+                        New Tenant
+                    </button>
+                </div>
+
+                <div id="auth-connected" class="auth-connected hidden">
+                    <span class="tenant-chip">
+                        <strong id="tenant-badge-name">Tenant</strong>
+                        <code id="tenant-badge-prefix">hk_live_...</code>
+                    </span>
+                    <button id="disconnect-btn" type="button" class="btn btn-ghost btn-sm">Sign Out</button>
+                </div>
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        <section id="secret-banner" class="secret-banner hidden" role="status">
+            <div class="secret-banner-copy">
+                <strong id="secret-banner-title">One-Time Secret Generated</strong>
+                <p class="muted small">Store this value securely now — Hookshot cannot display it again after dismissal.
+                </p>
+                <code id="secret-banner-value" class="secret-code"></code>
+            </div>
+            <div class="secret-banner-actions">
+                <button id="copy-secret-btn" type="button" class="btn btn-primary btn-sm">Copy</button>
+                <button id="dismiss-secret-btn" type="button" class="btn btn-ghost btn-sm">Dismiss</button>
+            </div>
+        </section>
+
+        <section id="onboarding-card" class="onboarding-card">
+            <div class="onboarding-inner">
+                <p class="eyebrow">DURABLE WEBHOOKS &bull; CIRCUIT BREAKING &bull; AI TRIAGE</p>
+                <h1>Reliable webhook delivery, built to inspect.</h1>
+                <p class="muted">
+                    Create an isolated tenant in one click or paste an existing <code>hk_live_...</code> key
+                    above to manage endpoints, Redis circuit states, HMAC ingestion, and Gemini DLQ diagnostics.
+                </p>
+                <form id="quick-tenant-form" class="inline-form">
+                    <label for="quick-tenant-name" class="sr-only">Tenant workspace name</label>
+                    <input id="quick-tenant-name" type="text" class="input"
+                        placeholder="Workspace name (e.g. Acme Payments)" maxlength="255" required />
+                    <button id="quick-tenant-btn" type="submit" class="btn btn-primary">
+                        Create Tenant Workspace
+                    </button>
+                </form>
+            </div>
+        </section>
+
+        <div id="workspace" class="hidden">
+            <section class="kpi-grid" aria-label="Delivery metrics">
+                <button type="button" class="kpi-card" data-status-filter="">
+                    <span class="kpi-label">Total Events</span>
+                    <strong id="kpi-total" class="kpi-value">0</strong>
+                </button>
+                <button type="button" class="kpi-card" data-status-filter="RETRYING">
+                    <span class="kpi-label">In-Flight</span>
+                    <strong id="kpi-inflight" class="kpi-value text-amber">0</strong>
+                </button>
+                <button type="button" class="kpi-card" data-status-filter="DELIVERED">
+                    <span class="kpi-label">Delivered</span>
+                    <strong id="kpi-delivered" class="kpi-value text-emerald">0</strong>
+                </button>
+                <button type="button" class="kpi-card" data-status-filter="FAILED">
+                    <span class="kpi-label">DLQ Failed</span>
+                    <strong id="kpi-failed" class="kpi-value text-rose">0</strong>
+                </button>
+                <div class="kpi-card kpi-static">
+                    <span class="kpi-label">Active Endpoints</span>
+                    <strong id="kpi-endpoints" class="kpi-value">0 / 0</strong>
+                </div>
+            </section>
+
+            <div class="workspace-grid">
+                <div class="column-left">
+                    <section class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2>Endpoints &amp; Circuit Breakers</h2>
+                                <p class="muted small">Encrypted secrets, wildcard filters, and live Redis health</p>
+                            </div>
+                            <button id="toggle-endpoint-form-btn" type="button" class="btn btn-primary btn-sm">
+                                + Register Endpoint
+                            </button>
+                        </div>
+
+                        <form id="endpoint-form" class="subform hidden">
+                            <div class="field">
+                                <label for="ep-url-input">Destination URL</label>
+                                <input id="ep-url-input" type="url" class="input"
+                                    placeholder="https://webhook.site/your-id" required />
+                            </div>
+                            <div class="field-row">
+                                <div class="field">
+                                    <label for="ep-rate-input">Rate Limit (/sec)</label>
+                                    <input id="ep-rate-input" type="number" class="input" value="50" min="1" max="10000"
+                                        required />
+                                </div>
+                                <div class="field">
+                                    <label for="ep-timeout-input">Timeout (ms)</label>
+                                    <input id="ep-timeout-input" type="number" class="input" value="5000" min="100"
+                                        max="30000" required />
+                                </div>
+                            </div>
+                            <div class="field">
+                                <label for="ep-events-input">Subscribed Event Patterns (comma-separated, blank =
+                                    all)</label>
+                                <input id="ep-events-input" type="text" class="input"
+                                    placeholder="payment.*, github.pull_request" />
+                            </div>
+                            <div class="form-actions">
+                                <button id="create-ep-submit" type="submit" class="btn btn-primary btn-sm">Save
+                                    Endpoint</button>
+                                <button id="cancel-ep-form-btn" type="button"
+                                    class="btn btn-ghost btn-sm">Cancel</button>
+                            </div>
+                        </form>
+
+                        <div id="endpoints-list" class="endpoints-list">
+                            <p class="empty-state">No endpoints registered yet.</p>
+                        </div>
+                    </section>
+
+                    <section class="panel">
+                        <div class="panel-header">
+                            <div>
+                                <h2>Webhook &amp; Provider Simulator</h2>
+                                <p class="muted small">Test native delivery or browser-signed GitHub/Razorpay webhooks
+                                </p>
+                            </div>
+                        </div>
+
+                        <div id="sim-tabs" class="segmented-tabs" role="tablist">
+                            <button type="button" class="seg-btn active" data-sim-mode="native">Native</button>
+                            <button type="button" class="seg-btn" data-sim-mode="github">GitHub HMAC</button>
+                            <button type="button" class="seg-btn" data-sim-mode="razorpay">Razorpay HMAC</button>
+                        </div>
+
+                        <form id="simulator-form" class="sim-form">
+                            <div class="field">
+                                <label for="sim-endpoint-select">Target Endpoint</label>
+                                <select id="sim-endpoint-select" class="input" required></select>
+                            </div>
+
+                            <div id="sim-native-fields">
+                                <div class="field-row">
+                                    <div class="field">
+                                        <label for="sim-event-type">Event Type</label>
+                                        <input id="sim-event-type" type="text" class="input"
+                                            value="invoice.payment_failed" maxlength="128" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="sim-idempotency-key">Idempotency-Key (optional)</label>
+                                        <input id="sim-idempotency-key" type="text" class="input"
+                                            placeholder="evt_unique_123" maxlength="255" />
+                                    </div>
+                                </div>
+                                <div class="field">
+                                    <label for="sim-ordering-key">Ordering Key (optional FIFO)</label>
+                                    <input id="sim-ordering-key" type="text" class="input" placeholder="order_42"
+                                        maxlength="255" />
+                                </div>
+                            </div>
+
+                            <div id="sim-provider-fields" class="hidden">
+                                <div class="field">
+                                    <label for="sim-signing-secret">Endpoint Signing Secret (used by Web Crypto
+                                        HMAC)</label>
+                                    <input id="sim-signing-secret" type="text" class="input input-secret"
+                                        placeholder="whsec_..." autocomplete="off" spellcheck="false"
+                                        data-lpignore="true" />
+                                </div>
+                                <div class="field-row">
+                                    <div id="sim-github-event-wrap" class="field">
+                                        <label for="sim-github-event">X-GitHub-Event</label>
+                                        <input id="sim-github-event" type="text" class="input" value="pull_request" />
+                                    </div>
+                                    <div class="field">
+                                        <label for="sim-delivery-id">Provider Delivery / Event ID</label>
+                                        <input id="sim-delivery-id" type="text" class="input"
+                                            placeholder="deliv_9001" />
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="field">
+                                <label for="sim-payload">JSON Payload</label>
+                                <textarea id="sim-payload" class="input code-textarea" rows="5">{
+  "order_id": 42,
+  "amount": 1990,
+  "currency": "INR"
+}</textarea>
+                            </div>
+
+                            <button id="sim-send-btn" type="submit" class="btn btn-primary btn-full">
+                                Send Signed Webhook
+                            </button>
+                        </form>
+
+                        <div id="sim-result" class="sim-result hidden" aria-live="polite"></div>
+                    </section>
+                </div>
+
+                <div class="column-right">
+                    <section class="panel panel-events">
+                        <div class="panel-header panel-header-wrap">
+                            <div>
+                                <h2>Event Stream &amp; DLQ Console</h2>
+                                <p class="muted small">Click any event to inspect attempts, run Gemini AI triage, or
+                                    replay</p>
+                            </div>
+                            <button id="bulk-replay-btn" type="button" class="btn btn-danger btn-sm hidden">
+                                Bulk Replay All Failed
+                            </button>
+                        </div>
+
+                        <div class="toolbar">
+                            <div id="status-filter-tabs" class="filter-pills">
+                                <button type="button" class="pill active" data-status="">All</button>
+                                <button type="button" class="pill" data-status="DELIVERED">Delivered</button>
+                                <button type="button" class="pill" data-status="PENDING">Pending</button>
+                                <button type="button" class="pill" data-status="RETRYING">Retrying</button>
+                                <button type="button" class="pill" data-status="PROCESSING">Processing</button>
+                                <button type="button" class="pill" data-status="FAILED">DLQ Failed</button>
+                            </div>
+                            <label for="events-endpoint-filter" class="sr-only">Filter by endpoint</label>
+                            <select id="events-endpoint-filter" class="input input-sm">
+                                <option value="">All Endpoints</option>
+                            </select>
+                        </div>
+
+                        <div class="table-wrap">
+                            <table class="events-table">
+                                <thead>
+                                    <tr>
+                                        <th>Event Type</th>
+                                        <th>Status</th>
+                                        <th>Attempts</th>
+                                        <th>Correlation</th>
+                                        <th>Created</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="events-tbody">
+                                    <tr>
+                                        <td colspan="5" class="empty-cell">No events recorded yet.</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+
+                        <div class="pagination-bar">
+                            <span id="page-info" class="muted small">0 events</span>
+                            <div class="pagination-actions">
+                                <button id="prev-page-btn" type="button" class="btn btn-ghost btn-sm"
+                                    disabled>Prev</button>
+                                <button id="next-page-btn" type="button" class="btn btn-ghost btn-sm"
+                                    disabled>Next</button>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+    <aside id="event-drawer" class="drawer" aria-hidden="true" aria-label="Event inspection drawer">
+        <div class="drawer-header">
+            <div>
+                <div class="drawer-title-row">
+                    <h2 id="drawer-event-type">Event Detail</h2>
+                    <span id="drawer-status-pill" class="badge">PENDING</span>
+                </div>
+                <p class="muted small mono">
+                    ID: <span id="drawer-event-id">-</span> | Corr: <span id="drawer-correlation-id">-</span>
+                </p>
+            </div>
+            <div class="drawer-header-actions">
+                <button id="drawer-replay-btn" type="button" class="btn btn-primary btn-sm hidden">
+                    Replay Event
+                </button>
+                <button id="drawer-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close drawer">
+                    Close
+                </button>
+            </div>
+        </div>
+
+        <div class="drawer-body">
+            <section id="ai-triage-box" class="ai-box hidden">
+                <div class="ai-box-header">
+                    <div>
+                        <h3>Gemini AI Failure Triage</h3>
+                        <p class="muted small">PII-redacted root-cause analysis and replay safety guidance</p>
+                    </div>
+                    <div class="ai-actions">
+                        <button id="ai-diagnose-btn" type="button" class="btn btn-indigo btn-sm">
+                            Diagnose with Gemini
+                        </button>
+                        <button id="ai-refresh-btn" type="button" class="btn btn-ghost btn-sm hidden">
+                            Refresh
+                        </button>
+                    </div>
+                </div>
+                <div id="ai-result-area" class="ai-result muted small">
+                    Click "Diagnose with Gemini" to classify why this event entered the DLQ.
+                </div>
+            </section>
+
+            <section class="drawer-section">
+                <h3>Delivery Attempt Waterfall</h3>
+                <div id="drawer-attempts-list" class="attempts-list">
+                    <p class="muted small">No delivery attempts recorded yet.</p>
+                </div>
+            </section>
+
+            <section class="drawer-section">
+                <h3>Stored Headers</h3>
+                <pre id="drawer-headers-pre" class="code-block">{}</pre>
+            </section>
+
+            <section class="drawer-section">
+                <h3>Stored Payload</h3>
+                <pre id="drawer-payload-pre" class="code-block">{}</pre>
+            </section>
+        </div>
+    </aside>
+
+    <div id="tenant-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true"
+        aria-labelledby="tenant-modal-title">
+        <div class="modal-card">
+            <h3 id="tenant-modal-title">Create New Tenant</h3>
+            <p class="muted small">Hookshot generates an isolated workspace and an API key shown once.</p>
+            <form id="modal-tenant-form">
+                <div class="field">
+                    <label for="modal-tenant-name">Tenant Name</label>
+                    <input id="modal-tenant-name" type="text" class="input" placeholder="Acme Corp" maxlength="255"
+                        required />
+                </div>
+                <div class="form-actions">
+                    <button id="modal-tenant-submit" type="submit" class="btn btn-primary btn-sm">Create Tenant</button>
+                    <button id="modal-tenant-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="rotate-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true"
+        aria-labelledby="rotate-modal-title">
+        <div class="modal-card">
+            <h3 id="rotate-modal-title">Rotate Signing Secret</h3>
+            <p id="rotate-ep-url" class="muted small mono"></p>
+            <form id="rotate-secret-form">
+                <div class="field">
+                    <label for="rotate-grace-select">Zero-Downtime Dual-Signature Grace Window</label>
+                    <select id="rotate-grace-select" class="input">
+                        <option value="86400">24 hours (Recommended zero-downtime)</option>
+                        <option value="3600">1 hour (Short transition window)</option>
+                        <option value="0">Immediate Cutover (Revoke old secret now)</option>
+                    </select>
+                </div>
+                <div class="form-actions">
+                    <button id="rotate-submit" type="submit" class="btn btn-primary btn-sm">Rotate Secret</button>
+                    <button id="rotate-cancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="toast-container" class="toast-container" aria-live="polite"></div>
+</body>
+
+</html>
