@@ -3,7 +3,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query
 
-from app.api.deps import CurrentTenant, DBSession
+from app.api.deps import CurrentTenant, DBSession, RedisClient, enforce_api_rate_limit
 from app.schemas.ai_triage import AIDiagnosisResponse
 from app.schemas.dlq import (
     DLQEventDetailResponse,
@@ -18,6 +18,7 @@ from app.services.dlq_service import (
 )
 
 router = APIRouter(prefix="/api/v1/dlq", tags=["dlq"])
+_AI_DIAGNOSE_LIMIT_PER_MIN = 20
 
 
 @router.get("", response_model=DLQListResponse)
@@ -70,9 +71,16 @@ async def diagnose_event(
     event_id: uuid.UUID,
     tenant: CurrentTenant,
     db: DBSession,
+    redis: RedisClient,
     refresh: Annotated[bool, Query()] = False,
 ) -> AIDiagnosisResponse:
     """Run PII-redacted AI root-cause diagnosis for a FAILED DLQ event."""
+    await enforce_api_rate_limit(
+        redis=redis,
+        scope_key=f"ratelimit:api:diagnose:{tenant.id}",
+        prod_limit=_AI_DIAGNOSE_LIMIT_PER_MIN,
+        window_ms=60_000,
+    )
     return await diagnose_dlq_event(
         db=db,
         tenant_id=tenant.id,

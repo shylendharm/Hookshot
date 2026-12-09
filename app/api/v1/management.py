@@ -2,11 +2,17 @@ import logging
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from redis.exceptions import RedisError
 from sqlalchemy import select
 
-from app.api.deps import CurrentTenant, DBSession, RedisClient
+from app.api.deps import (
+    CurrentTenant,
+    DBSession,
+    RedisClient,
+    enforce_api_rate_limit,
+    extract_client_ip,
+)
 from app.core.security import (
     encrypt_secret,
     generate_api_key,
@@ -33,6 +39,7 @@ from app.services.circuit_breaker import (
 
 router = APIRouter(prefix="/api/v1", tags=["management"])
 logger = logging.getLogger(__name__)
+_TENANT_CREATE_LIMIT_PER_MIN = 15
 
 async def _get_owned_endpoint(
     db: DBSession,
@@ -62,9 +69,18 @@ async def _get_owned_endpoint(
 )
 async def create_tenant(
     payload: TenantCreateRequest,
+    request: Request,
     db: DBSession,
+    redis: RedisClient,
 ) -> TenantCreateResponse:
     """Provision a new tenant and return its raw API key once."""
+    client_ip = extract_client_ip(request)
+    await enforce_api_rate_limit(
+        redis=redis,
+        scope_key=f"ratelimit:api:tenants:{client_ip}",
+        prod_limit=_TENANT_CREATE_LIMIT_PER_MIN,
+        window_ms=60_000,
+    )
     raw_key, key_prefix, key_hash = generate_api_key()
     tenant = Tenant(
         name=payload.name,

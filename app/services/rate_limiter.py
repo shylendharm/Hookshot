@@ -52,15 +52,17 @@ def rate_limit_key(endpoint_id: uuid.UUID) -> str:
     return f"ratelimit:endpoint:{endpoint_id}"
 
 
-async def acquire_rate_limit(
+async def acquire_sliding_window_limit(
     redis: Redis,
     *,
-    endpoint_id: uuid.UUID,
+    key: str,
     limit: int,
     window_ms: int = 1000,
     now_ms: int | None = None,
 ) -> RateLimitResult:
-    """Attempt to acquire one rate-limit slot for an endpoint atomically in Redis."""
+    """Attempt to acquire one slot against an arbitrary Redis sliding-window key."""
+    if not key:
+        raise ValueError("key must not be empty")
     if limit <= 0:
         raise ValueError("limit must be positive")
     if window_ms <= 0:
@@ -70,7 +72,7 @@ async def acquire_rate_limit(
 
     script = redis.register_script(_SLIDING_WINDOW_LUA)
     raw_result = await script(
-        keys=[rate_limit_key(endpoint_id)],
+        keys=[key],
         args=[
             limit,
             window_ms,
@@ -87,4 +89,22 @@ async def acquire_rate_limit(
         current_count=current_count,
         limit=limit,
         retry_after_ms=retry_after_ms,
+    )
+
+
+async def acquire_rate_limit(
+    redis: Redis,
+    *,
+    endpoint_id: uuid.UUID,
+    limit: int,
+    window_ms: int = 1000,
+    now_ms: int | None = None,
+) -> RateLimitResult:
+    """Attempt to acquire one rate-limit slot for an endpoint atomically in Redis."""
+    return await acquire_sliding_window_limit(
+        redis,
+        key=rate_limit_key(endpoint_id),
+        limit=limit,
+        window_ms=window_ms,
+        now_ms=now_ms,
     )

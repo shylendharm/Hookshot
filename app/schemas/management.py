@@ -1,48 +1,11 @@
-import ipaddress
 import uuid
 from datetime import datetime
-from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.core.config import get_settings
+from app.core.ssrf import validate_webhook_url
 from app.core.subscriptions import normalize_subscribed_events
 from app.services.circuit_breaker import CircuitState
-
-
-def validate_webhook_url(raw_url: str) -> str:
-    """Validate scheme, host, length, and SSRF safety for a webhook target URL."""
-    url = raw_url.strip()
-    if not url or len(url) > 2048:
-        raise ValueError("URL must be between 1 and 2048 characters")
-
-    parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
-        raise ValueError("URL must be a valid http or https URL with a hostname")
-
-    hostname = parsed.hostname.lower()
-    if hostname == "metadata.google.internal":
-        raise ValueError("Cloud metadata hosts are forbidden")
-
-    try:
-        ip_obj = ipaddress.ip_address(hostname)
-    except ValueError:
-        ip_obj = None
-
-    if ip_obj is not None and ip_obj.is_link_local:
-        raise ValueError("Link-local / metadata IP addresses are forbidden")
-
-    if get_settings().APP_ENV == "production":
-        if parsed.scheme != "https":
-            raise ValueError("Production webhook URLs must use https")
-        if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith(".internal"):
-            raise ValueError("Private or localhost URLs are forbidden in production")
-        if ip_obj is not None and (
-            ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved or ip_obj.is_multicast
-        ):
-            raise ValueError("Private or loopback IP addresses are forbidden in production")
-
-    return url
 
 
 class TenantCreateRequest(BaseModel):

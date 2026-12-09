@@ -20,7 +20,7 @@ from app.api.v1.management import router as management_router
 from app.api.v1.providers import router as providers_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
-from app.core.middleware import CorrelationIdMiddleware
+from app.core.middleware import CorrelationIdMiddleware, SecurityHeadersMiddleware
 from app.core.redis import close_redis, get_redis
 from app.db.session import engine, get_db
 
@@ -72,6 +72,7 @@ app.include_router(dlq_router)
 app.include_router(providers_router)
 app.include_router(events_router)
 app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(SecurityHeadersMiddleware)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

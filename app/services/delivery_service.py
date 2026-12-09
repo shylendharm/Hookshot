@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.retry import calculate_retry_delay_seconds, parse_retry_after_seconds
 from app.core.security import decrypt_secret
 from app.core.signing import SIGNATURE_HEADER, build_signature_header
+from app.core.ssrf import assert_safe_delivery_url
 from app.models import DeliveryAttempt, EventStatus, WebhookEvent
 from app.services.circuit_breaker import (
     check_circuit,
@@ -23,6 +24,7 @@ from app.services.rate_limiter import acquire_rate_limit
 logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BODY_CHARS = 2000
+MAX_RESPONSE_BODY_BYTES = 16_384
 MAX_ERROR_MESSAGE_CHARS = 1000
 
 
@@ -172,18 +174,37 @@ async def deliver_event(
 
     started_at = time.perf_counter()
     try:
-        response = await http_client.post(
+        await assert_safe_delivery_url(event.endpoint.url)
+        async with http_client.stream(
+            "POST",
             event.endpoint.url,
             content=body_bytes,
             headers=outbound_headers,
             timeout=timeout,
             follow_redirects=False,
+        ) as response:
+            http_status_code = response.status_code
+            retry_after_header = response.headers.get("Retry-After")
+            chunks: list[bytes] = []
+            collected = 0
+            async for chunk in response.aiter_bytes():
+                remaining = MAX_RESPONSE_BODY_BYTES - collected
+                if remaining <= 0:
+                    break
+                slice_bytes = chunk[:remaining]
+                chunks.append(slice_bytes)
+                collected += len(slice_bytes)
+            response_body = _truncate(
+                b"".join(chunks).decode(errors="replace"),
+                MAX_RESPONSE_BODY_CHARS,
+            )
+            if not (200 <= response.status_code < 300):
+                error_message = f"Destination returned HTTP {response.status_code}"
+    except ValueError as exc:
+        error_message = _truncate(
+            f"Blocked by SSRF policy: {exc}",
+            MAX_ERROR_MESSAGE_CHARS,
         )
-        http_status_code = response.status_code
-        retry_after_header = response.headers.get("Retry-After")
-        response_body = _truncate(response.text, MAX_RESPONSE_BODY_CHARS)
-        if not (200 <= response.status_code < 300):
-            error_message = f"Destination returned HTTP {response.status_code}"
     except httpx.TimeoutException as exc:
         error_message = _truncate(
             f"Request timed out after {event.endpoint.timeout_ms}ms: {exc.__class__.__name__}",
