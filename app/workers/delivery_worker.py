@@ -6,6 +6,7 @@ import socket
 import time
 
 import httpx
+from prometheus_client import start_http_server
 from redis.asyncio import Redis
 
 from app.core.config import get_settings
@@ -169,6 +170,10 @@ def main() -> None:
     """Entrypoint for `python -m app.workers.delivery_worker`."""
     settings = get_settings()
     configure_logging(settings.LOG_LEVEL)
+    metrics_port = int(os.environ.get("WORKER_METRICS_PORT", "0"))
+    if metrics_port > 0:
+        start_http_server(metrics_port)
+        logger.info("Worker Prometheus metrics listening on port %d", metrics_port)
     asyncio.run(_run_with_signals())
 
 

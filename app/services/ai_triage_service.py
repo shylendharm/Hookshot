@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import get_settings
+from app.core.metrics import record_ai_diagnosis_metric
 from app.core.redactor import redact_mapping, redact_text
 from app.models import (
     AIDiagnosis,
@@ -219,6 +220,7 @@ async def diagnose_dlq_event(
             )
         ).scalar_one_or_none()
         if cached is not None:
+            record_ai_diagnosis_metric(mode="cached")
             return AIDiagnosisResponse(
                 event_id=cached.event_id,
                 failure_category=FailureCategory(cached.failure_category),
@@ -235,6 +237,7 @@ async def diagnose_dlq_event(
     settings = get_settings()
 
     if settings.GEMINI_API_KEY is None:
+        record_ai_diagnosis_metric(mode="fallback")
         return _build_fallback_diagnosis(
             event=event,
             ordered_attempts=ordered_attempts,
@@ -256,6 +259,7 @@ async def diagnose_dlq_event(
         )
     except (APIError, httpx.HTTPError, TimeoutError, ValidationError, ValueError, OSError) as exc:
         logger.warning("Gemini DLQ triage degraded to fallback for %s: %s", event.id, exc)
+        record_ai_diagnosis_metric(mode="fallback")
         return _build_fallback_diagnosis(
             event=event,
             ordered_attempts=ordered_attempts,
@@ -288,6 +292,7 @@ async def diagnose_dlq_event(
     )
     updated_at = (await db.execute(upsert_stmt)).scalar_one()
     await db.commit()
+    record_ai_diagnosis_metric(mode="gemini")
 
     logger.info("Diagnosed DLQ event %s with model %s", event.id, settings.GEMINI_MODEL)
     return AIDiagnosisResponse(

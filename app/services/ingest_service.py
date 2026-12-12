@@ -6,6 +6,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.metrics import record_ingest_metric
 from app.core.subscriptions import matches_subscribed_events
 from app.models import Endpoint, EventStatus, WebhookEvent
 from app.schemas.ingest import IngestEventRequest, IngestEventResponse
@@ -43,7 +44,11 @@ async def ingest_webhook_event(
             status_code=status.HTTP_409_CONFLICT,
             detail="Endpoint is paused and cannot accept new events",
         )
+    raw_provider = payload_data.headers.get("X-Webhook-Provider", "native")
+    source = raw_provider if raw_provider in {"github", "razorpay"} else "native"
+    
     if not matches_subscribed_events(payload_data.event_type, endpoint.subscribed_events):
+        record_ingest_metric(source=source, outcome="filtered")
         logger.info(
             "Filtered event_type=%s for endpoint %s (subscribed_events=%s)",
             payload_data.event_type,
@@ -88,6 +93,7 @@ async def ingest_webhook_event(
     inserted_row = (await db.execute(insert_stmt)).one_or_none()
     if inserted_row is not None:
         await db.commit()
+        record_ingest_metric(source=source,outcome="queued")
         logger.info(
             "Ingested webhook event %s for endpoint %s",
             inserted_row.id,
@@ -111,6 +117,7 @@ async def ingest_webhook_event(
         )
     ).scalar_one()
     await db.commit()
+    record_ingest_metric(source=source, outcome="deduplicated")
 
     logger.info(
         "Deduplicated webhook event %s for endpoint %s",

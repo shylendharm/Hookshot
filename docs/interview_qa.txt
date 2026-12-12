@@ -1,0 +1,232 @@
+Module 1 — "What Is X?" Interview Q&A Bank
+
+1. What is a Webhook?
+- Simple Definition: A reverse API call (HTTP POST) sent automatically from one server to another server the moment an event happens (like "payment.captured" or "pull_request.opened"), instead of the receiver constantly polling "any updates?".
+- In Hookshot: External producers send events to Hookshot, and Hookshot reliably signs and delivers them to each customer's registered endpoint.url.
+
+2. What is a Webhook Reliability Gateway (and why not use plain httpx.post())?
+- Simple Definition: A specialized middleware service sitting between event producers and destination servers that guarantees webhooks are durably queued, signed, rate-limited, retried with backoff, circuit-broken on outages, and auditable in a DLQ.
+- In Hookshot: Calling httpx.post() directly inside a checkout endpoint hangs user requests when merchant servers are slow and loses events forever if either server crashes.
+
+3. What is the Store-and-Forward Pattern (202 Accepted)?
+- Simple Definition: Saving an incoming request safely to durable disk storage first, immediately returning 202 Accepted (~5 ms), and letting separate background workers process and deliver it asynchronously later.
+- In Hookshot: ingest_service.py commits to PostgreSQL and replies 202 before any slow network call to a customer server ever starts.
+
+4. What is Synchronous vs. Asynchronous Processing?
+- Simple Definition: Synchronous waits until the whole job finishes before replying (POST waits 10s for merchant 200 OK); Asynchronous hands off the job to a queue/worker and replies immediately (202 Accepted).
+- In Hookshot: Ingestion is fast and synchronous only up to the PostgreSQL commit; outbound webhook delivery is completely asynchronous.
+
+5. What is a Message Queue (and what is FOR UPDATE SKIP LOCKED)?
+- Simple Definition: A FIFO buffer holding pending jobs so producers and consumers can run at different speeds without losing work. FOR UPDATE SKIP LOCKED is a PostgreSQL lock mode letting multiple workers claim unclaimed rows concurrently without blocking each other or grabbing the same row twice.
+- In Hookshot: Replaces RabbitMQ/Kafka in v1 so saving the event and enqueuing it happen in a single ACID commit (queue_service.py).
+
+6. What is Horizontal Scaling vs. Vertical Scaling (and Load Balancing)?
+- Simple Definition:
+  - Vertical Scaling: Upgrading one machine with bigger CPU/RAM.
+  - Horizontal Scaling: Adding more identical server/worker instances running in parallel.
+  - Load Balancing: A traffic router sitting in front of multiple API instances spreading incoming HTTP requests evenly so no single instance overloads.
+- In Hookshot: FastAPI stays completely stateless (all state lives in Postgres/Redis), so cloud platforms (Render/Koyeb) can load-balance N API instances while N independent delivery_worker processes race safely via SKIP LOCKED and Redis Lua.
+
+7. What is the Dual-Write Problem & Transactional Outbox Pattern?
+- Simple Definition: Updating two separate systems (e.g., saving to PostgreSQL and publishing to RabbitMQ/Kafka) in one request creates a crash window where #1 succeeds and #2 fails, causing lost or inconsistent messages. Transactional Outbox writes the event into a Postgres table first and has a separate relay publish it safely to the broker.
+- In Hookshot: Keeping the v1 queue directly inside PostgreSQL eliminates dual-writes completely — and past ~10k RPS, Hookshot can evolve to Transactional Outbox + NATS/Kafka.
+
+8. What is an ACID Transaction?
+- Simple Definition: A database guarantee that operations are Atomic (all-or-nothing), Consistent (passes CHECK/UNIQUE rules), Isolated (concurrent queries don't corrupt each other), and Durable (written to disk so crashes don't erase committed rows).
+- In Hookshot: Every ingested event and every DeliveryAttempt status transition commits atomically inside PostgreSQL.
+
+9. What is a Partial B-Tree Index (ix_webhook_events_ready_queue)?
+- Simple Definition: A database index built over only a filtered subset of rows (WHERE status IN ('PENDING', 'RETRYING')) instead of the entire table.
+- In Hookshot: Even when 10 million historical DELIVERED rows sit in webhook_events, the worker polling index stays tiny (containing only active/retrying rows), keeping polling sub-millisecond.
+
+10. What is MVCC, Table Bloat, and autovacuum?
+- Simple Definition: PostgreSQL's Multi-Version Concurrency Control (MVCC) never overwrites rows in place on UPDATE — it writes a new version so readers never block writers, leaving old dead tuples. autovacuum is Postgres's background cleaner that reclaims disk space from dead tuples so heavy queues don't bloat.
+- In Hookshot: PENDING -> PROCESSING -> DELIVERED updates rely on autovacuum (and monthly table partitioning at huge scale).
+
+11. What is ON DELETE RESTRICT vs. ON DELETE CASCADE?
+- Simple Definition: Foreign-key rules deciding what happens if a parent row is deleted: CASCADE automatically wipes out all child rows; RESTRICT blocks deletion while child rows still exist.
+- In Hookshot: endpoints -> webhook_events -> delivery_attempts use ON DELETE RESTRICT so nobody can accidentally erase production audit history.
+
+12. What is a Schema Migration (Alembic)?
+- Simple Definition: Version-controlled, reversible Python/SQL scripts tracking every database change (upgrade / downgrade) across dev, CI, and production databases safely.
+- In Hookshot: Managed via Alembic (alembic upgrade head, alembic check) — e.g., cleanly adding ai_diagnoses in Step 6 and rotation/subscription columns in Step 7.
+
+
+========================================================================
+Module 2 — "What Is X?" Interview Q&A Bank
+========================================================================
+
+13. What is Multi-Tenancy?
+- Simple Definition: Running one shared application and database that serves multiple independent customers ("tenants") while keeping every customer's data, API keys, endpoints, and events strictly isolated from each other.
+- In Hookshot: Every endpoint belongs to one tenant_id, and every query filters by the authenticated tenant from CurrentTenant.
+
+14. What is IDOR / BOLA (and why return 404 instead of 403)?
+- Simple Definition: Insecure Direct Object Reference (Broken Object Level Authorization — OWASP API1) happens when User B passes User A's UUID into a URL (/events/{id}) and the server fails to check ownership.
+- In Hookshot: Every route joins Endpoint and checks Endpoint.tenant_id == tenant.id. Hookshot returns 404 Not Found instead of 403 Forbidden so attackers cannot even confirm whether a guessed UUID belongs to another company.
+
+15. What is Hashing (SHA-256) vs. Encryption (Fernet)?
+- Simple Definition: Hashing is a one-way scramble (cannot be reversed back to plaintext); Encryption is a two-way lock (can be decrypted using a secret key).
+- In Hookshot: Tenant API keys use one-way SHA-256 (clients send the raw key on every request, so Hookshot never needs to reverse it). Endpoint signing secrets use two-way Fernet AES because delivery workers must recover plaintext whsec_... secrets to sign outbound webhooks.
+
+16. Why use SHA-256 instead of bcrypt for API keys?
+- Simple Definition: bcrypt is intentionally slow (~100 ms) to stop brute-force guessing on short human passwords. High-entropy 256-bit random API tokens cannot be brute-forced, and running bcrypt on every API call would limit throughput to ~10 requests/sec per CPU core.
+- In Hookshot: SHA-256 verifies Bearer keys in microseconds safely.
+
+17. What is a Timing Attack & Constant-Time Comparison (compare_digest)?
+- Simple Definition: A timing attack guesses a secret character by character by measuring tiny nanosecond speed differences in naive == comparisons (which stop immediately at the first wrong character).
+- In Hookshot: secrets.compare_digest and hmac.compare_digest always compare every byte in fixed time so response latency leaks zero bits about valid secrets.
+
+18. What is HMAC-SHA256 & Raw-Body Signature Verification?
+- Simple Definition: Hash-based Message Authentication Code combines a shared secret key + raw HTTP body bytes via SHA-256 so a receiver can prove both authenticity (came from the real sender) and integrity (nobody altered the payload in transit).
+- In Hookshot: GitHub (X-Hub-Signature-256) and Razorpay (X-Razorpay-Signature) adapters read await request.body() raw TCP bytes before JSON parsing, because re-serializing JSON alters whitespace or key ordering and breaks valid signatures.
+
+19. What is Idempotency (Idempotency-Key + ON CONFLICT DO NOTHING)?
+- Simple Definition: Ensuring repeating the exact same request multiple times (e.g., network retries) creates only ONE resource and triggers only ONE side effect, just like pressing an elevator button five times.
+- In Hookshot: Composite UNIQUE(endpoint_id, idempotency_key) paired with PostgreSQL ON CONFLICT DO NOTHING safely deduplicates parallel retries and returns 202 (deduplicated=true) with the original event_id.
+
+20. What is a Race Condition (and why SELECT-then-INSERT breaks)?
+- Simple Definition: A concurrency bug where two parallel requests read shared state before either writes ("Time-of-Check to Time-of-Use"). With SELECT-then-INSERT, two simultaneous retries both see 0 rows and both insert duplicates or crash with IntegrityError.
+- In Hookshot: Letting PostgreSQL enforce uniqueness atomically in one INSERT ... ON CONFLICT statement eliminates the race window completely.
+
+21. What is Event-Type Filtering (subscribed_events) & why return 202 instead of 422?
+- Simple Definition: Letting an endpoint subscribe only to matching event glob patterns (like ["payment.*", "github.pull_request"]) so irrelevant traffic is ignored before queuing or hitting downstream servers.
+- In Hookshot: Unmatched events return 202 Accepted (filtered=true) with zero DB inserts because returning 4xx causes providers like GitHub and Razorpay to retry repeatedly and disable your webhook.
+
+22. What is a Correlation ID (X-Correlation-ID) & ASGI Middleware?
+- Simple Definition: Middleware wraps every incoming HTTP request and outgoing response across the app. A Correlation ID is a unique tracking ID stamped at API entry and propagated via ContextVar and PostgreSQL to background workers so all logs across services trace back to one request.
+- In Hookshot: CorrelationIdMiddleware sets X-Correlation-ID on response headers and logs, saving it on webhook_events so worker delivery/DLQ logs share the exact same ID.
+
+
+========================================================================
+Module 3 — "What Is X?" Interview Q&A Bank
+========================================================================
+
+23. What is a Deadlock (and how does FOR UPDATE SKIP LOCKED prevent it)?
+- Simple Definition: A deadlock happens when Worker A holds Row 1 and waits for Row 2 while Worker B holds Row 2 and waits for Row 1 — both freeze forever.
+- In Hookshot: SKIP LOCKED tells workers never to wait on already-locked rows; they skip locked rows immediately and claim other ready events cleanly in consistent (next_retry_at, sequence_id) order.
+
+24. What is Head-of-Line (HOL) Blocking (and how does Per-Key FIFO avoid it)?
+- Simple Definition: Head-of-Line blocking occurs when one slow or stuck item at the front of a queue delays every unrelated item behind it.
+- In Hookshot: Event ordering (EXISTS older in-flight check) is scoped per (endpoint_id, ordering_key) using sequence_id. Only events sharing the same ordering_key wait in order (skipping terminal FAILED rows), while independent customers and keys deliver in parallel.
+
+25. What is a Stale Lease Reaper (locked_at)?
+- Simple Definition: A background cleanup check that rescues work abandoned by crashed workers whose temporary ownership timer ("lease") has expired.
+- In Hookshot: Every 30 seconds, reclaim_stale_processing_events resets rows stuck in PROCESSING with locked_at older than 60 seconds back to RETRYING (or FAILED if max_attempts exhausted), preventing silent webhook loss after SIGKILL crashes.
+
+26. What is SIGINT vs. SIGTERM vs. SIGKILL (Graceful Shutdown)?
+- Simple Definition: SIGINT (Ctrl+C) and SIGTERM (Docker/cloud stop signal) politely ask a process to finish in-flight work and exit cleanly; SIGKILL kills the process instantaneously with zero cleanup.
+- In Hookshot: delivery_worker.py handles SIGINT/SIGTERM via loop.call_soon_threadsafe(stop_event.set), finishes its active batch, and closes httpx, Redis, and DB pools cleanly inside finally:.
+
+27. What is HTTP Connection Pooling (Keep-Alive)?
+- Simple Definition: Keeping a shared pool of already-established TCP + TLS connections warm in memory so repeated HTTP requests reuse them instead of repeating full 3-way TCP + TLS handshakes every time.
+- In Hookshot: run_worker_loop shares one httpx.AsyncClient pool (max_connections=100, max_keepalive_connections=20), cutting handshake latency and preventing OS ephemeral port exhaustion (TIME_WAIT).
+
+28. What is the asyncio Event Loop (and why use asyncio.to_thread for DNS)?
+- Simple Definition: Python asyncio runs multiple concurrent tasks on one single thread by switching between them whenever one awaits non-blocking I/O. Running synchronous blocking code freezes every other task on that thread.
+- In Hookshot: Because socket.getaddrinfo() is synchronous C blocking I/O, assert_safe_delivery_url wraps DNS resolution inside asyncio.to_thread() so a slow 200ms DNS lookup never stalls parallel webhook deliveries inside asyncio.gather().
+
+29. Why must parallel asyncio.gather tasks never share one SQLAlchemy AsyncSession?
+- Simple Definition: An AsyncSession manages one stateful connection transaction and is not safe for concurrent use by two coroutines at once — parallel commit() or execute() calls raise InvalidRequestError.
+- In Hookshot: process_one_event() opens its own isolated AsyncSessionLocal() per event inside asyncio.gather(..., return_exceptions=True) so one failed webhook never corrupts or rolls back sibling events.
+
+30. What is SSRF & TOCTOU DNS Rebinding?
+- Simple Definition: Server-Side Request Forgery tricks your backend server into calling internal services (127.0.0.1, Redis, cloud metadata 169.254.169.254) using your server's privileged network position. DNS Rebinding exploits Time-of-Check-to-Time-of-Use (TOCTOU): registering a domain with a public IP first, then flipping DNS to 169.254.169.254 right before delivery.
+- In Hookshot: ssrf.py blocks metadata IPs, private CIDRs, embedded URL credentials, and resolved private DNS IPs in production both at endpoint registration and again right before outbound delivery.
+
+31. Why set follow_redirects=False on outbound webhook requests?
+- Simple Definition: If Hookshot automatically followed HTTP 301/302 redirects, an attacker could register a public HTTPS URL that replies with "302 Location: http://169.254.169.254/latest/meta-data", bypassing registration SSRF checks.
+- In Hookshot: Redirects are treated as endpoint misconfigurations rather than blindly followed.
+
+32. What is Bounded Response Streaming (http_client.stream OOM Guard)?
+- Simple Definition: Reading an HTTP response body incrementally in small chunks and stopping early once a maximum byte cap is reached, instead of loading an arbitrarily large response into RAM first.
+- In Hookshot: delivery_service.py streams via aiter_bytes() capped at MAX_RESPONSE_BODY_BYTES (16 KB) and decodes with errors="replace", stopping a malicious 500 MB server response from crashing workers with Out-of-Memory (OOMKill).
+
+
+========================================================================
+Module 4 — "What Is X?" Interview Q&A Bank
+========================================================================
+
+33. What is a Rate Limiter (and Sliding Window ZSET vs. Fixed Window)?
+- Simple Definition: A traffic controller capping how many requests hit a destination or API within a time window (e.g., 50 req/sec). Fixed Window counters allow double-bursts right across minute/second boundaries (50 at 00:00.99s + 50 at 00:01.01s = 100 in 20ms).
+- In Hookshot: rate_limiter.py stores request timestamps inside a Redis Sorted Set (ZSET), removes entries older than (now_ms - window_ms), and checks ZCARD < limit for a true rolling window. When blocked, Retry-After = max(1, (oldest_score + window_ms) - now_ms) ms.
+
+34. Why use Redis Lua Scripts instead of Python GET -> IF -> SET?
+- Simple Definition: Python GET -> check -> SET is three separate network commands, allowing two workers to both read count=4 < 5 simultaneously and both send requests (race condition).
+- In Hookshot: Redis executes an entire Lua script single-threaded as one atomic operation, preventing race conditions across concurrent workers.
+
+35. Why use redis.call('TIME') inside Lua instead of Python time.time()?
+- Simple Definition: Separate API/worker containers can have slight OS clock drift between machines (clock skew).
+- In Hookshot: Reading Redis's own TIME clock guarantees every worker agrees on the exact same millisecond timeline.
+
+36. What is a Circuit Breaker (CLOSED, OPEN, HALF_OPEN)?
+- Simple Definition: An automatic safety switch that stops workers from wasting sockets hammering an unresponsive downstream server.
+- In Hookshot: Normal state is CLOSED. At 5 consecutive failures, the circuit trips OPEN for cooldown_ms = 30,000 ms (deferring events in Postgres with zero wire calls). After cooldown expires, it enters HALF_OPEN; a 200 OK resets to CLOSED (DEL key), while failure re-opens for another 30s.
+
+37. What is the HALF_OPEN Single-Probe Lease (and why does it expire in 35s)?
+- Simple Definition: A temporary single-winner lock when an OPEN circuit's cooldown ends so only ONE canary probe tests recovery while all other queued events keep waiting (preventing a Thundering Herd crash).
+- In Hookshot: Lua sets probe_inflight = 1 until now_ms + 35,000 ms. If the probe worker crashes mid-request, the 35s lease expires automatically so the circuit never stays deadlocked. Idle TTL = max(60,000, cooldown_ms * 10 + probe_lease_ms) = 335,000 ms cleans up stale Redis keys safely without expiring mid-cooldown.
+
+38. What is Fail-Open vs. Fail-Closed?
+- Simple Definition: When a dependency (like Redis) goes unreachable: Fail-Open allows traffic through temporarily without that check (prioritizing availability); Fail-Closed rejects requests with 503/401 (prioritizing strict enforcement).
+- In Hookshot: Because Postgres enforces real auth and IDOR ownership while Redis holds only throttling/circuit counters, Hookshot catches (RedisError, OSError) and fails open so a Redis restart never drops webhooks or locks out users. (By contrast, a revoked-session security blacklist must fail closed.)
+
+39. What is a Replay Attack (and why sign "<timestamp>.<body_bytes>" with a 300s window)?
+- Simple Definition: An attacker sniffs a valid signed webhook ("Pay $500") over the network and re-sends that exact request days later. Signing only body_bytes cannot block old replays; an unsigned timestamp header could be edited.
+- In Hookshot: signing.py computes HMAC-SHA256 over f"{t}.{body}" and checks abs(now_ts - t) <= 300 seconds, cryptographically locking the timestamp to the payload and expiring old packets after 5 minutes.
+
+40. What is Zero-Downtime Dual-Secret Rotation (v1=<new>,v1=<old>)?
+- Simple Definition: Replacing a webhook signing secret safely with an overlap grace window so live receivers don't fail with 401 before deploying the new key.
+- In Hookshot: POST /endpoints/{id}/rotate-secret moves the old secret to previous_signing_secret_encrypted with secret_grace_until (default 24h; 0s for instant leak cutover). During the grace window, Hookshot emits X-Hookshot-Signature: t=...,v1=<new>,v1=<old> so both old and updated receivers verify cleanly.
+
+41. What is Exponential Backoff with Full Jitter (Uniform(0, ceiling))?
+- Simple Definition: Increasing retry wait times exponentially after repeated failures, then multiplying/sampling randomly across [0, ceiling] so thousands of failed events don't wake up on the exact same second (Retry Storm).
+- In Hookshot: retry.py calculates ceiling(n) = min(300.0, 5.0 * 2**min(n - 1, 30)) -> 5s, 10s, 20s, 40s, 80s, 160s, 300s, then picks random.uniform(0.0, ceiling). Capping the exponent at 30 prevents OverflowError on large attempt numbers.
+
+42. What is HTTP Retry-After Respect (and why clamp it at 3600s)?
+- Simple Definition: Honoring an overloaded server's explicit Retry-After header (seconds or RFC HTTP-date) on HTTP 429 or 503 responses instead of retrying blindly sooner.
+- In Hookshot: effective_delay = max(full_jitter, min(parsed_retry_after, 3600.0)). Clamping at 1 hour protects against timedelta overflow or indefinite queue starvation from malicious/buggy headers.
+
+
+========================================================================
+Module 5 — "What Is X?" Interview Q&A Bank
+========================================================================
+
+43. What is a Dead Letter Queue (DLQ)?
+- Simple Definition: A holding zone for messages/events that exhausted all retry attempts (status = FAILED) so they are safely preserved for inspection, debugging, and manual replay instead of blocking live queues or being dropped.
+- In Hookshot: Failed events enter the DLQ (/api/v1/dlq), keep all DeliveryAttempt history intact, and remain queryable and replayable in the Control Plane UI.
+
+44. How does DLQ Replay avoid Duplicate Attempt crashes (max_attempts = attempt_count + 5)?
+- Simple Definition: Because delivery_attempts enforces UNIQUE(event_id, attempt_number), resetting attempt_count = 0 on Replay would collide with old Attempt #1 and crash with UniqueViolationError.
+- In Hookshot: Replay leaves attempt_count untouched (e.g., 5), sets max_attempts = attempt_count + 5 (10), and updates status = 'PENDING' atomically WHERE status = 'FAILED' so concurrent clicks return 409 Conflict instead of double-queuing.
+
+45. What is Pre-LLM Deterministic PII Redaction (and why not ask the LLM prompt to ignore secrets)?
+- Simple Definition: Scrubbing emails, passwords, Bearer tokens, JWTs, API keys, and URL query tokens (?token=...) in Python memory BEFORE calling an external AI API. Prompt instructions ("please ignore passwords") still leak raw secrets over the internet to the LLM provider.
+- In Hookshot: redactor.py recursively clones and masks sensitive data before building the Gemini prompt, while leaving stored PostgreSQL payloads intact so DLQ replays still deliver valid webhooks. Also truncates payload_preview to 2,000 chars to bound token cost.
+
+46. What is Structured JSON Output (response_schema + temperature=0.1)?
+- Simple Definition: Constraining an LLM to output strictly typed JSON matching a Pydantic schema instead of free-form paragraphs that crash UI parsers or downstream automation.
+- In Hookshot: ai_triage_service.py passes response_mime_type="application/json", response_schema=GeminiDiagnosisOutput, and low temperature=0.1 to gemini-3.5-flash-lite so failure_category and replay_safety always match valid database enums.
+
+47. What is Graceful Degradation / Non-Cached Fallback (degraded=True)?
+- Simple Definition: Keeping a feature functional with simpler deterministic logic when an external AI or network dependency fails, rather than returning a 500 error.
+- In Hookshot: If GEMINI_API_KEY is missing, Gemini times out (10s), or hits 429 quota, _build_fallback_diagnosis maps the last HTTP status code to safe categories (degraded=True) and intentionally does NOT save it to ai_diagnoses so future retries upgrade cleanly once Gemini recovers.
+
+48. What is AI Cache Upsert (ai_diagnoses + ON CONFLICT DO UPDATE)?
+- Simple Definition: Storing one cached diagnosis per failed event (UNIQUE(event_id)) so repeated dashboard views cost zero LLM tokens, while ?refresh=true safely overwrites the row atomically even under concurrent clicks.
+- In Hookshot: INSERT INTO ai_diagnoses ... ON CONFLICT (event_id) DO UPDATE updates root_cause, suggested_fix, model_name, and updated_at cleanly without race-condition duplicates.
+
+49. What are OWASP Security Headers (CSP, X-Frame-Options, nosniff, HSTS)?
+- Simple Definition: HTTP response headers instructing browsers to block Clickjacking iframes (X-Frame-Options: DENY, frame-ancestors 'none'), block MIME-type guessing (nosniff), restrict script execution exclusively to /static/app.js (script-src 'self' CSP), and enforce HTTPS over TLS proxies (HSTS).
+- In Hookshot: SecurityHeadersMiddleware skips strict UI CSP on /docs and /redoc so Swagger UI scripts still load, and omits HSTS on plain HTTP localhost so local dev never breaks.
+
+50. What is X-Forwarded-For Spoofing (and why read the rightmost IP)?
+- Simple Definition: Attackers can send a fake leftmost "X-Forwarded-For: 1.2.3.4" header to bypass IP rate limits, whereas cloud reverse proxies (Render, Koyeb) append the caller's real TCP socket IP onto the right side.
+- In Hookshot: extract_client_ip() reads forwarded.split(",")[-1].strip() so spoofed prefixes cannot evade POST /api/v1/tenants production throttling.
+
+51. What is Savepoint Test Isolation vs. Real Pooled Concurrency Testing?
+- Simple Definition: Because PostgreSQL MVCC hides uncommitted rows from other TCP connections, single-connection API tests use create_savepoint + trans.rollback() (<5ms automatic cleanup), whereas multi-worker SKIP LOCKED tests must commit real rows via AsyncSessionLocal() so parallel connections see and race on the exact same rows before manual child-to-parent cleanup.
+- In Hookshot: Fast API suites run inside rolled-back savepoints; Chaos/Worker suites commit real data, clean up child->parent in finally:, and call engine.dispose() across async event loops.
+
+52. What is Chaos Engineering (test_chaos.py + MockTransport)?
+- Simple Definition: Intentionally injecting realistic production failures (500 storms, ReadTimeout/ConnectError, crashed worker leases, dead Redis sockets, transient DB errors) into automated tests to prove the system degrades safely without data loss or duplicate deliveries.
+- In Hookshot: test_chaos.py exercises all 5 fault drills deterministically offline using httpx.MockTransport and dead Redis endpoints without relying on flaky sleeps or live internet calls.

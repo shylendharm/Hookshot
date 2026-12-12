@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     APP_NAME: str = "Hookshot"
     APP_ENV: Literal["development", "staging", "production", "test"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    RUN_EMBEDDED_WORKER: bool = False
 
     DATABASE_URL: str
     DB_POOL_SIZE: int = Field(default=10, ge=1, le=100)

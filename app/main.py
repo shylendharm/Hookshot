@@ -1,6 +1,7 @@
+import asyncio
 import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated
 
@@ -20,9 +21,11 @@ from app.api.v1.management import router as management_router
 from app.api.v1.providers import router as providers_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.core.metrics import render_prometheus_metrics
 from app.core.middleware import CorrelationIdMiddleware, SecurityHeadersMiddleware
 from app.core.redis import close_redis, get_redis
 from app.db.session import engine, get_db
+from app.workers.delivery_worker import run_worker_loop
 
 settings = get_settings()
 configure_logging(settings.LOG_LEVEL)
@@ -31,12 +34,41 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Manage application startup validation and graceful pool shutdown."""
-    logger.info("Starting %s in %s mode", settings.APP_NAME, settings.APP_ENV)
-    yield
-    logger.info("Shutting down %s; closing database and Redis pools", settings.APP_NAME)
-    await close_redis()
-    await engine.dispose()
+    """Manage application startup, optional embedded worker, and graceful shutdown."""
+    current_settings = get_settings()
+    logger.info("Starting %s in %s mode", current_settings.APP_NAME, current_settings.APP_ENV)
+
+    worker_stop_event: asyncio.Event | None = None
+    worker_task: asyncio.Task[None] | None = None
+    if current_settings.RUN_EMBEDDED_WORKER:
+        logger.info("Starting embedded delivery worker inside API process")
+        worker_stop_event = asyncio.Event()
+        worker_task = asyncio.create_task(
+            run_worker_loop(
+                stop_event=worker_stop_event,
+                worker_id="embedded-worker",
+            )
+        )
+
+    try:
+        yield
+    finally:
+        if worker_stop_event is not None and worker_task is not None:
+            logger.info("Stopping embedded delivery worker")
+            worker_stop_event.set()
+            try:
+                await asyncio.wait_for(worker_task, timeout=10.0)
+            except TimeoutError:
+                worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
+
+        logger.info(
+            "Shutting down %s; closing database and Redis pools",
+            current_settings.APP_NAME,
+        )
+        await close_redis()
+        await engine.dispose()
 
 
 app = FastAPI(
@@ -118,3 +150,9 @@ async def readiness_check(
         return {"status": "not_ready", "checks": checks}
 
     return {"status": "ready", "checks": checks}
+
+@app.get("/metrics/prometheus", tags=["observability"])
+async def prometheus() -> Response:
+    """Expose Prometheus text-format metrics for scraping."""
+    payload, content_type = render_prometheus_metrics()
+    return Response(content=payload, media_type=content_type)

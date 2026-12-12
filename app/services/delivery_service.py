@@ -9,12 +9,19 @@ from redis.exceptions import RedisError
 from sqlalchemy import func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.metrics import (
+    IN_FLIGHT_DELIVERIES,
+    classify_delivery_status,
+    record_circuit_trip,
+    record_delivery_outcome,
+)
 from app.core.retry import calculate_retry_delay_seconds, parse_retry_after_seconds
 from app.core.security import decrypt_secret
 from app.core.signing import SIGNATURE_HEADER, build_signature_header
 from app.core.ssrf import assert_safe_delivery_url
 from app.models import DeliveryAttempt, EventStatus, WebhookEvent
 from app.services.circuit_breaker import (
+    CircuitState,
     check_circuit,
     record_circuit_failure,
     record_circuit_success,
@@ -104,6 +111,7 @@ async def deliver_event(
         raise ValueError("WebhookEvent.endpoint must be loaded before delivery")
 
     if not event.endpoint.is_active:
+        record_delivery_outcome(outcome="deferred", status_class="endpoint_paused")
         return await _reschedule_without_attempt(db, event=event)
 
     if redis is not None:
@@ -119,6 +127,7 @@ async def deliver_event(
                     event.endpoint.id,
                     cb_result.retry_after_ms,
                 )
+                record_delivery_outcome(outcome="deferred", status_class="circuit_open")
                 return await _reschedule_without_attempt(
                     db, event=event, delay_ms=cb_result.retry_after_ms
                 )
@@ -140,6 +149,7 @@ async def deliver_event(
                     rate_result.limit,
                     rate_result.retry_after_ms,
                 )
+                record_delivery_outcome(outcome="deferred", status_class="rate_limited")
                 return await _reschedule_without_attempt(
                     db, event=event, delay_ms=rate_result.retry_after_ms
                 )
@@ -173,6 +183,7 @@ async def deliver_event(
     retry_after_header: str | None = None
 
     started_at = time.perf_counter()
+    IN_FLIGHT_DELIVERIES.inc()
     try:
         await assert_safe_delivery_url(event.endpoint.url)
         async with http_client.stream(
@@ -215,8 +226,11 @@ async def deliver_event(
             f"HTTP transport error ({exc.__class__.__name__}): {exc}",
             MAX_ERROR_MESSAGE_CHARS,
         )
+    finally:
+        IN_FLIGHT_DELIVERIES.dec()
 
-    latency_ms = max(0, int((time.perf_counter() - started_at) * 1000))
+    duration_seconds = max(0.0, time.perf_counter() - started_at)
+    latency_ms = int(duration_seconds * 1000)
     next_status = _next_status_for_outcome(
         http_status_code=http_status_code,
         attempt_number=attempt_number,
@@ -228,7 +242,9 @@ async def deliver_event(
             if next_status == EventStatus.DELIVERED:
                 await record_circuit_success(redis, endpoint_id=event.endpoint.id)
             else:
-                await record_circuit_failure(redis, endpoint_id=event.endpoint.id)
+                cb_update = await record_circuit_failure(redis, endpoint_id=event.endpoint.id)
+                if cb_update.state == CircuitState.OPEN:
+                    record_circuit_trip()
         except (RedisError, OSError) as exc:
             logger.warning(
                 "Circuit breaker state update failed for %s: %s",
@@ -266,6 +282,14 @@ async def deliver_event(
         update(WebhookEvent).where(WebhookEvent.id == event.id).values(**event_updates)
     )
     await db.commit()
+    record_delivery_outcome(
+        outcome=next_status.value.lower(),
+        status_class=classify_delivery_status(
+            http_status_code=http_status_code,
+            error_message=error_message,
+        ),
+        latency_seconds=duration_seconds,
+    )
 
     logger.info(
         "Delivery attempt %d for event %s finished with status=%s http=%s latency_ms=%d",
